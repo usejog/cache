@@ -1,0 +1,96 @@
+name: Verify Actions cache grants
+on:
+  push:
+    branches: [verify-cache-grants-dec02]
+permissions:
+  actions: read
+jobs:
+  verify:
+    name: Verify scoped runtime claims
+    runs-on: jog-2vcpu
+    timeout-minutes: 5
+    cache-mode: read
+    steps:
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        with:
+          script: |
+            // Compare GitHub's credentials in memory. Only fixed labels, types and booleans leave.
+            try {
+              const crypto = require('node:crypto');
+              const [head, body, sig] = process.env.ACTIONS_RUNTIME_TOKEN.split('.');
+              const decode = part => JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
+              const h = decode(head);
+              const c = decode(body);
+              const issuer = 'https://token.actions.githubusercontent.com';
+              const fetched = await fetch(issuer + '/.well-known/jwks', {redirect: 'error'});
+              if (!fetched.ok || h.alg !== 'RS256') throw new Error();
+              const jwk = (await fetched.json()).keys.find(k => k.kid === h.kid && k.kty === 'RSA');
+              if (!jwk || !crypto.verify('RSA-SHA256', Buffer.from(head + '.' + body),
+                  crypto.createPublicKey({key: jwk, format: 'jwk'}), Buffer.from(sig,'base64url'))) throw new Error();
+              const {data} = await github.rest.actions.listJobsForWorkflowRun({
+                ...context.repo, run_id: context.runId, filter: 'latest'
+              });
+              const job = data.jobs.find(j => j.runner_name === process.env.RUNNER_NAME && j.name === 'Verify scoped runtime claims');
+              if (!job) throw new Error();
+              const env = process.env;
+              const same = (a,b) => a != null && b != null && String(a) === String(b);
+              const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+              const scp = (typeof c.scp === 'string' ? c.scp : '').split(/\s+/);
+              const results = scp.map(v => v.split(':')).find(p => p.length === 3 && p[0] === 'Actions.Results');
+              const raw = typeof c.ac === 'string' ? JSON.parse(c.ac) : c.ac;
+              const granted = Array.isArray(raw) ? raw : [];
+              const auds = Array.isArray(c.aud) ? c.aud : [c.aud];
+              const matches = x => Boolean(x) && auds.includes(x);
+              const url = s => { try { return new URL(s); } catch { return null; } };
+              const parsed = url(auds[0]);
+              const runtime = url(env.ACTIONS_RUNTIME_URL), resultsUrl = url(env.ACTIONS_RESULTS_URL);
+              const vsoPrefix = 'vstoken.actions.githubusercontent.com|vso:';
+              const vso = typeof auds[0] === 'string' && auds[0].startsWith(vsoPrefix) ? auds[0].slice(vsoPrefix.length) : '';
+              const checks = {
+                verifiedSignature: true, fixedIssuer: c.iss === issuer,
+                issuerWithSlash: c.iss === issuer + '/',
+                ownerMatches: same(c.repository_owner_id,env.GITHUB_REPOSITORY_OWNER_ID),
+                repoMatches: same(c.repository_id,env.GITHUB_REPOSITORY_ID),
+                runMatches: same(c.run_id,context.runId), runnerMatches: same(c.runner_id,job.runner_id),
+                jobMatchesRestId: same(c.job_id,job.id), jobIsUuid: uuid.test(c.job_id),
+                expInFuture: c.exp > Date.now()/1000,
+                resultsScopeHasUuids: Boolean(results && uuid.test(results[1]) && uuid.test(results[2])),
+                claimJobMatchesResultsJob: Boolean(results && same(c.job_id,results[2])),
+                branchAllowsRead: granted.some(g => g.Scope === env.GITHUB_REF && (g.Permission & 1) !== 0),
+                anyScopeAllowsWrite: granted.some(g => (g.Permission & 2) !== 0),
+                grantsOnlyExpectedBits: granted.every(g => Number.isSafeInteger(g.Permission) && g.Permission >= 0 && g.Permission <= 3),
+                grantScopeIsRef: granted.some(g => typeof g.Scope === 'string' && g.Scope.startsWith('refs/')),
+                modeIsRead: env.ACTIONS_CACHE_MODE === 'read', audIsArray: Array.isArray(c.aud),
+                audienceIsUuid: uuid.test(auds[0]), audienceIsUrl: parsed !== null,
+                audienceRuntimeEndpoint: matches(env.ACTIONS_RUNTIME_URL),
+                audienceResultsEndpoint: matches(env.ACTIONS_RESULTS_URL),
+                audienceRuntimeOrigin: matches(runtime?.origin) || matches(runtime?.origin + '/'),
+                audienceResultsOrigin: matches(resultsUrl?.origin) || matches(resultsUrl?.origin + '/'),
+                audienceRuntimeHost: matches(runtime?.hostname),
+                audienceSameRuntimeHost: parsed != null && parsed.hostname === runtime?.hostname,
+                audienceGithubActionsHost: parsed != null && parsed.protocol === 'https:' && parsed.hostname.endsWith('.actions.githubusercontent.com'),
+                audiencePipelines: matches('https://pipelines.actions.githubusercontent.com') || matches('https://pipelines.actions.githubusercontent.com/'),
+                audienceVstoken: matches('https://vstoken.actions.githubusercontent.com') || matches('https://vstoken.actions.githubusercontent.com/'),
+                audienceIssuer: matches(issuer) || matches(issuer+'/'),
+                audienceGithub: matches('https://github.com') || matches('https://api.github.com'),
+                audienceVsoService: Boolean(vso), audienceVsoInstanceIsUuid: uuid.test(vso),
+                audienceVsoMatchesRuntimePath: Boolean(vso && runtime?.pathname.split('/').includes(vso)),
+                audienceVsoMatchesResultsPath: Boolean(vso && resultsUrl?.pathname.split('/').includes(vso)),
+                audienceActionsResults: matches('actions:results') || matches('https://github.com/actions'),
+                audienceRepositoryOwner: matches('https://github.com/'+context.repo.owner),
+                audienceAzureDevops: matches('499b84ac-1321-427f-aa17-267ca6975798'),
+                audienceVisualStudio: matches('00000014-0000-0000-c000-000000000000')
+              };
+              const types = {};
+              for (const key of ['iss','aud','exp','nbf','iat','ac','scp','repository_id','repository_owner_id','run_id','runner_id','job_id','run_attempt','IdentityTypeClaim'])
+                types[key] = typeof c[key];
+              core.info(JSON.stringify({types,checks}));
+              if (!(checks.fixedIssuer || checks.issuerWithSlash) || !checks.ownerMatches ||
+                  !checks.repoMatches || !checks.runMatches || !checks.runnerMatches ||
+                  !checks.expInFuture || !checks.modeIsRead || !checks.branchAllowsRead ||
+                  !checks.grantsOnlyExpectedBits || checks.anyScopeAllowsWrite) {
+                core.setFailed('A signed identity or read-only cache grant did not match this job.');
+              }
+            } catch {
+              core.setFailed('The scoped credential could not be verified. No credential fields were logged.');
+            }
