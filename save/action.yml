@@ -1,0 +1,27 @@
+name: "Jog Cache Save"
+description: "Save build artifacts to Jog's 3-tier cache (local host NVMe, same-DC peers, and R2)."
+author: "Jog"
+branding:
+  icon: "upload"
+  color: "orange"
+inputs:
+  path:
+    description: "A list of files, directories, and wildcard patterns to save (supports !exclusions and ~)."
+    required: true
+  key:
+    description: "An explicit key for saving the cache."
+    required: true
+  share:
+    description: "Who may read the saved entry: branch (default), shared (cross-branch opt-in), or private (exact scope only)."
+    required: false
+    default: "branch"
+  compression:
+    description: "Archive compression algorithm: zstd (default), zstd-fast, or none."
+    required: false
+    default: "zstd"
+outputs:
+  cache-saved:
+    description: "A boolean string ('true' or 'false') indicating whether a new cache entry was committed."
+runs:
+  using: "node24"
+  main: "../dist/save.mjs"
