@@ -1,0 +1,63 @@
+name: Cache canary
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  save:
+    runs-on: jog-2vcpu
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Restore and register the post-job save
+        id: cache
+        uses: ./
+        with:
+          path: canary/payload
+          key: canary-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Restore with stock actions/cache and register its post-job save
+        id: stock
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: canary/stock
+          key: stock-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Write the payload for this run
+        env:
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+          STOCK_HIT: ${{ steps.stock.outputs.cache-hit }}
+        run: |
+          test "$CACHE_HIT" = false
+          test "$STOCK_HIT" != true
+          mkdir -p canary
+          printf '%s/%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > canary/payload
+          cp canary/payload canary/stock
+  restore:
+    needs: save
+    runs-on: jog-2vcpu
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Require an exact hit in a fresh job
+        id: cache
+        uses: ./restore
+        with:
+          path: canary/payload
+          key: canary-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+      - name: Require stock actions/cache to restore its own key
+        id: stock
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: canary/stock
+          key: stock-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+      - name: Compare restored bytes
+        env:
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+          CACHE_SOURCE: ${{ steps.cache.outputs.cache-source }}
+          STOCK_HIT: ${{ steps.stock.outputs.cache-hit }}
+        run: |
+          test "$CACHE_HIT" = true
+          test "$STOCK_HIT" = true
+          cmp canary/payload canary/stock
+          printf '%s/%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" | cmp - canary/payload
+          printf 'Verified restored bytes from %s.\n' "$CACHE_SOURCE"

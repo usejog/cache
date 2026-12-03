@@ -1,0 +1,62 @@
+name: "Jog Cache"
+description: "Fast 3-tier build caching on Jog runners (local host NVMe, same-DC peers, and R2) with safe cross-branch sharing."
+author: "Jog"
+branding:
+  icon: "zap"
+  color: "orange"
+inputs:
+  path:
+    description: "A list of files, directories, and wildcard patterns to cache and restore (supports !exclusions and ~)."
+    required: true
+  key:
+    description: "An explicit key for restoring and saving the cache."
+    required: true
+  restore-keys:
+    description: "An ordered multiline list of prefix-matched keys to use for restoring stale cache if no exact cache hit occurred."
+    required: false
+    default: ""
+  share:
+    description: "Who may read entries saved by this step: branch (default), shared (cross-branch opt-in), or private (exact scope only)."
+    required: false
+    default: "branch"
+  cross-branch:
+    description: "Whether restore consults other branches' shared entries: exact (default), all (exact + restore-keys), or none."
+    required: false
+    default: "exact"
+  compression:
+    description: "Archive compression algorithm: zstd (default), zstd-fast, or none."
+    required: false
+    default: "zstd"
+  lookup-only:
+    description: "Check if a cache entry exists for the given input(s) without downloading it."
+    required: false
+    default: "false"
+  fail-on-cache-miss:
+    description: "Fail the workflow step if no cache entry is found."
+    required: false
+    default: "false"
+  save-always:
+    description: "Run the post step to save the cache even if another step before it fails."
+    required: false
+    default: "false"
+  job-status:
+    description: "The runner supplies the current job status to the post step."
+    default: ${{ job.status }}
+outputs:
+  cache-hit:
+    description: "A boolean string ('true' or 'false') indicating an exact match was found for the primary key."
+  cache-primary-key:
+    description: "The primary key evaluated during restore."
+  cache-matched-key:
+    description: "The key of the restored cache entry, if any."
+  cache-matched-scope:
+    description: "The verified branch/scope of the restored cache entry, if any."
+  cache-source:
+    description: "Where the restored cache came from: host, peer, r2, lookup, or none."
+  cache-size-bytes:
+    description: "Compressed size in bytes of the matched or restored cache entry (0 on miss)."
+runs:
+  using: "node24"
+  main: "dist/restore.mjs"
+  post: "dist/save.mjs"
+  post-if: "success() || failure()"

@@ -1,0 +1,13 @@
+{
+  "name": "@usejog/cache",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Jog first-party 3-tier GitHub Actions cache (local host NVMe, same-DC peers, and R2)",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
