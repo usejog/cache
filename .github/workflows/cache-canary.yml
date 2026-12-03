@@ -16,7 +16,7 @@ jobs:
           key: canary-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Restore with stock actions/cache and register its post-job save
         id: stock
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: canary/stock
           key: stock-${{ github.run_id }}-${{ github.run_attempt }}
@@ -45,7 +45,7 @@ jobs:
           fail-on-cache-miss: true
       - name: Require stock actions/cache to restore its own key
         id: stock
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: canary/stock
           key: stock-${{ github.run_id }}-${{ github.run_attempt }}
