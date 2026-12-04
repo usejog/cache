@@ -1,3 +1,4 @@
+# Manual end-to-end canary on live Jog runners (separated from public unit CI in ci.yml).
 name: Cache canary
 on: workflow_dispatch
 permissions:
@@ -7,7 +8,7 @@ jobs:
     runs-on: jog-2vcpu
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Restore and register the post-job save
         id: cache
         uses: ./
@@ -35,7 +36,7 @@ jobs:
     runs-on: jog-2vcpu
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require an exact hit in a fresh job
         id: cache
         uses: ./restore

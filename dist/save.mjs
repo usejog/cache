@@ -1,4 +1,4 @@
-import { pathToFileURL } from "node:url";
+import assert from "node:assert/strict";
 
 import { createArchiveStream } from "./archive.mjs";
 import { requestSaveCheck, requestSaveStream } from "./client.mjs";
@@ -21,41 +21,68 @@ import {
   getMultilineInput,
   getState,
   info,
+  isMainModule,
   notice,
+  resolveHomeDir,
   resolveJogCacheEndpoint,
   resolveWorkspace,
   setOutput,
+  validateCacheKey,
   warning,
 } from "./runtime.mjs";
 
 function explainClamp(clamp) {
   if (clamp === "untrusted_run_clamped") {
-    return " (requested share=shared was clamped to branch for untrusted run safety)";
+    return "requested share=shared was clamped to branch for untrusted run safety";
   }
   if (clamp === "cross_branch_disabled_by_policy") {
-    return " (requested share=shared was clamped to branch by repository/organization policy)";
+    return "requested share=shared was clamped to branch by repository/organization policy";
   }
   return "";
 }
 
-export async function runSave(env = process.env) {
+function handleNonOkSaveResult(stage, result, env) {
+  if (result.kind === "ok") return null;
+  setOutput("cache-saved", "false", env);
+  if (result.kind === "disabled") {
+    info("@usejog/cache: blob cache is not enabled for this organization; skipping save.");
+    return { saved: false, reason: "disabled" };
+  }
+  if (result.kind === "not_configured") {
+    info("@usejog/cache: blob cache service is not configured on this host; skipping save.");
+    return { saved: false, reason: "not_configured" };
+  }
+  if (result.kind === "narrowed") {
+    info("@usejog/cache: skipping cache save because this job is narrowed (read-only).");
+    return { saved: false, reason: "narrowed" };
+  }
+  const suffix = stage === "check" ? "skipping save." : "continuing.";
+  const label = stage === "check" ? "save pre-check" : "save";
+  warning(`@usejog/cache ${label} failed (${result.code}): ${result.message}; ${suffix}`);
+  return { saved: false, reason: result.code };
+}
+
+export async function runSave(env = process.env, clientOptions = {}) {
   // When running as the post-step of `@usejog/cache`, restore.mjs saved state.
   // When invoked standalone via `@usejog/cache/save`, read inputs directly.
   // The runner evaluates action input defaults again at post time. Its
   // post-if expression has workflow inputs, so check this step's input here.
-  if (getInput("job-status", {}, env) === "failure" && !getBooleanInput("save-always", {}, env)) {
-    setOutput("cache-saved", "false", env);
-    info("Skipping cache save after the job failed.");
-    return { saved: false, reason: "job_failed" };
-  }
   if (getState(STATE_SKIP_SAVE, env) === "true") {
     setOutput("cache-saved", "false", env);
     info("Skipping cache save.");
     return { saved: false, reason: "skipped" };
   }
+  const jobStatus = getInput("job-status", {}, env).toLowerCase();
+  const saveAlways = getBooleanInput("save-always", { defaultValue: false }, env);
+  if (jobStatus && jobStatus !== "success" && !saveAlways) {
+    setOutput("cache-saved", "false", env);
+    info(`Skipping cache save after the job did not succeed (${jobStatus}).`);
+    return { saved: false, reason: "job_failed" };
+  }
 
   const statePrimaryKey = getState(STATE_PRIMARY_KEY, env);
   const primaryKey = statePrimaryKey || getInput("key", { required: true }, env);
+  validateCacheKey(primaryKey, "key");
 
   if (getState(STATE_EXACT_HIT, env) === "true") {
     setOutput("cache-saved", "false", env);
@@ -93,33 +120,17 @@ export async function runSave(env = process.env) {
       runnerName: endpoint.runnerName,
       key: primaryKey,
       share,
+      ...clientOptions,
     });
   } catch (err) {
+    if (err instanceof assert.AssertionError) throw err;
     setOutput("cache-saved", "false", env);
     warning(`@usejog/cache save pre-check unavailable (${err.message}); skipping save.`);
     return { saved: false, reason: "transport_error" };
   }
 
-  if (check.kind === "disabled") {
-    setOutput("cache-saved", "false", env);
-    info("@usejog/cache: blob cache is not enabled for this organization; skipping save.");
-    return { saved: false, reason: "disabled" };
-  }
-  if (check.kind === "not_configured") {
-    setOutput("cache-saved", "false", env);
-    info("@usejog/cache: blob cache service is not configured on this host; skipping save.");
-    return { saved: false, reason: "not_configured" };
-  }
-  if (check.kind === "narrowed") {
-    setOutput("cache-saved", "false", env);
-    info("@usejog/cache: skipping cache save because this job is narrowed (read-only).");
-    return { saved: false, reason: "narrowed" };
-  }
-  if (check.kind === "error") {
-    setOutput("cache-saved", "false", env);
-    warning(`@usejog/cache save pre-check failed (${check.code}): ${check.message}; skipping save.`);
-    return { saved: false, reason: check.code };
-  }
+  const checkStop = handleNonOkSaveResult("check", check, env);
+  if (checkStop) return checkStop;
 
   if (check.body.status === "already_exists") {
     setOutput("cache-saved", "false", env);
@@ -134,7 +145,18 @@ export async function runSave(env = process.env) {
 
   // 2. Resolve paths & skip cleanly if nothing exists to archive.
   const workspace = resolveWorkspace(env);
-  const { rootDir, relativePaths, uncompressedBytes } = resolveCachePaths(pathPatterns, workspace);
+  const homeDir = resolveHomeDir(env);
+  let resolved;
+  try {
+    resolved = resolveCachePaths(pathPatterns, workspace, homeDir);
+  } catch (err) {
+    if (err instanceof assert.AssertionError) throw err;
+    setOutput("cache-saved", "false", env);
+    warning(`@usejog/cache path resolution failed (${err.message}); skipping save.`);
+    return { saved: false, reason: "path_error" };
+  }
+
+  const { rootDir, relativePaths, uncompressedBytes } = resolved;
   if (relativePaths.length === 0) {
     setOutput("cache-saved", "false", env);
     warning(`Path validation failed: no files matched cache path(s) for key "${primaryKey}"; skipping save.`);
@@ -143,12 +165,13 @@ export async function runSave(env = process.env) {
 
   // 3. Stream `tar | zstd` directly to host `jog-cache` with zero local archive temp file.
   const startedAt = Date.now();
-  const archive = createArchiveStream({ rootDir, relativePaths, compression });
-  // Prevent unhandled rejection if an early non-200 HTTP response aborts the archive pipeline.
-  archive.done.catch(() => {});
+  let archive = null;
   let abortedEarly = false;
   let upload;
   try {
+    archive = createArchiveStream({ rootDir, relativePaths, compression });
+    // Prevent unhandled rejection if an early non-200 HTTP response aborts the archive pipeline.
+    archive.done.catch(() => {});
     upload = await requestSaveStream({
       origin: endpoint.origin,
       runnerName: endpoint.runnerName,
@@ -161,32 +184,21 @@ export async function runSave(env = process.env) {
         abortedEarly = true;
         archive.abort();
       },
+      ...clientOptions,
     });
     if (!abortedEarly) {
       await archive.done;
     }
   } catch (err) {
-    archive.abort();
+    if (err instanceof assert.AssertionError) throw err;
+    archive?.abort();
     setOutput("cache-saved", "false", env);
     warning(`@usejog/cache save failed (${err.message}); continuing.`);
     return { saved: false, reason: "upload_error" };
   }
 
-  if (upload.kind === "narrowed") {
-    setOutput("cache-saved", "false", env);
-    info("@usejog/cache: skipping cache save because this job is narrowed (read-only).");
-    return { saved: false, reason: "narrowed" };
-  }
-  if (upload.kind === "disabled") {
-    setOutput("cache-saved", "false", env);
-    info("@usejog/cache: blob cache is not enabled for this organization; skipping save.");
-    return { saved: false, reason: "disabled" };
-  }
-  if (upload.kind === "error") {
-    setOutput("cache-saved", "false", env);
-    warning(`@usejog/cache save failed (${upload.code}): ${upload.message}; continuing.`);
-    return { saved: false, reason: upload.code };
-  }
+  const uploadStop = handleNonOkSaveResult("upload", upload, env);
+  if (uploadStop) return uploadStop;
 
   const body = upload.body || {};
   if (body.status === "already_exists") {
@@ -206,6 +218,11 @@ export async function runSave(env = process.env) {
     );
     return { saved: false, reason: "exceeds_repo_limit" };
   }
+  if (body.status === "pending_missing") {
+    setOutput("cache-saved", "false", env);
+    warning(`Cache upload lease for key "${primaryKey}" expired before commit; not saved.`);
+    return { saved: false, reason: "pending_missing" };
+  }
   if (body.status !== "committed") {
     setOutput("cache-saved", "false", env);
     warning(`@usejog/cache save returned unexpected status '${body.status || "unknown"}'.`);
@@ -215,16 +232,16 @@ export async function runSave(env = process.env) {
   const elapsedMs = Math.max(1, Date.now() - startedAt);
   const compressedBytes = Number(body.compressed_bytes || 0);
   const speed = formatThroughput(compressedBytes, elapsedMs);
-  const clampNote = explainClamp(body.visibility_clamp);
-  const quotaNote =
-    body.repo_max_bytes
-      ? `, repo quota: ${formatBytes(body.repo_bytes)} / ${formatBytes(body.repo_max_bytes)}`
-      : "";
+  const clampReason = explainClamp(body.visibility_clamp);
+  const clampNote = clampReason ? ` (${clampReason})` : "";
+  const quotaNote = body.repo_max_bytes
+    ? `, repo quota: ${formatBytes(body.repo_bytes)} / ${formatBytes(body.repo_max_bytes)}`
+    : "";
   const evictNote = body.evicted_entries > 0 ? `, evicted ${body.evicted_entries} LRU` : "";
 
   setOutput("cache-saved", "true", env);
-  if (clampNote) {
-    notice(`@usejog/cache: ${clampNote.trim().replace(/^\(|\)$/g, "")}`);
+  if (clampReason) {
+    notice(`@usejog/cache: ${clampReason}`);
   }
   info(
     `Saved cache "${primaryKey}" (${formatBytes(compressedBytes)} compressed / ${formatBytes(uncompressedBytes)} raw, ${archive.compression}) in ${formatDuration(elapsedMs)}${speed ? ` (${speed})` : ""} [visibility: ${body.visibility || share}${quotaNote}${evictNote}]${clampNote}.`,
@@ -239,7 +256,7 @@ export async function runSave(env = process.env) {
   };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
   runSave().catch((err) => {
     error(err instanceof Error ? err.message : String(err));
     process.exitCode = 1;

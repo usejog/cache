@@ -9,14 +9,14 @@ inputs:
     description: "A list of files, directories, and wildcard patterns to restore (supports !exclusions and ~)."
     required: true
   key:
-    description: "An explicit key for restoring the cache."
+    description: "An explicit key for restoring the cache (up to 512 UTF-8 bytes; no commas or control characters)."
     required: true
   restore-keys:
-    description: "An ordered multiline list of prefix-matched keys to use if no exact hit occurred."
+    description: "An ordered multiline list of up to 16 prefix-matched keys to use if no exact hit occurred."
     required: false
     default: ""
   cross-branch:
-    description: "Whether restore consults other branches' shared entries: exact (default), all, or none."
+    description: "Whether restore consults other branches' shared entries: exact (default), all (exact + restore-keys), or none."
     required: false
     default: "exact"
   lookup-only:

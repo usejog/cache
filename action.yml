@@ -9,10 +9,10 @@ inputs:
     description: "A list of files, directories, and wildcard patterns to cache and restore (supports !exclusions and ~)."
     required: true
   key:
-    description: "An explicit key for restoring and saving the cache."
+    description: "An explicit key for restoring and saving the cache (up to 512 UTF-8 bytes; no commas or control characters)."
     required: true
   restore-keys:
-    description: "An ordered multiline list of prefix-matched keys to use for restoring stale cache if no exact cache hit occurred."
+    description: "An ordered multiline list of up to 16 prefix-matched keys to use for restoring a stale cache when no exact match is found."
     required: false
     default: ""
   share:
@@ -28,7 +28,7 @@ inputs:
     required: false
     default: "zstd"
   lookup-only:
-    description: "Check if a cache entry exists for the given input(s) without downloading it."
+    description: "Check if a cache entry exists for the given input(s) without downloading it or saving in the post step."
     required: false
     default: "false"
   fail-on-cache-miss:
@@ -40,7 +40,8 @@ inputs:
     required: false
     default: "false"
   job-status:
-    description: "The runner supplies the current job status to the post step."
+    description: "Internal: the runner supplies the current job status to the post step."
+    required: false
     default: ${{ job.status }}
 outputs:
   cache-hit:

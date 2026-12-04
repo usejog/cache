@@ -9,7 +9,7 @@ inputs:
     description: "A list of files, directories, and wildcard patterns to save (supports !exclusions and ~)."
     required: true
   key:
-    description: "An explicit key for saving the cache."
+    description: "An explicit key for saving the cache (up to 512 UTF-8 bytes; no commas or control characters)."
     required: true
   share:
     description: "Who may read the saved entry: branch (default), shared (cross-branch opt-in), or private (exact scope only)."
