@@ -1,8 +1,14 @@
+import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
+
+import { VALID_COMPRESSIONS } from "./runtime.mjs";
+
+const MAX_STDERR_BYTES = 8192;
 
 let cachedZstdAvailable = null;
 
@@ -18,9 +24,9 @@ export function hasZstd() {
  * is unavailable on the host so minimal test environments still work.
  */
 export function resolveCompression(requested) {
+  assert.ok(VALID_COMPRESSIONS.has(requested), `unsupported requested compression: ${requested}`);
   if (requested === "none") return "none";
-  if (hasZstd()) return requested;
-  return "none";
+  return hasZstd() ? requested : "none";
 }
 
 function zstdCompressArgs(compression) {
@@ -28,6 +34,59 @@ function zstdCompressArgs(compression) {
     return ["-T0", "-1", "--fast=3", "-c"];
   }
   return ["-T0", "-3", "-c"];
+}
+
+function spawnTool(cmd, args, stdio) {
+  const proc = spawn(cmd, args, { stdio });
+  let stderr = "";
+  if (proc.stderr) {
+    proc.stderr.setEncoding("utf8");
+    proc.stderr.on("data", (chunk) => {
+      if (stderr.length < MAX_STDERR_BYTES) {
+        stderr += chunk.slice(0, MAX_STDERR_BYTES - stderr.length);
+      }
+    });
+  }
+  return { name: cmd, proc, getStderr: () => stderr };
+}
+
+function killChildren(children) {
+  for (const { proc } of children) {
+    if (!proc.killed) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // Ignore already exited
+      }
+    }
+  }
+}
+
+function waitForChildren(children) {
+  return Promise.all(
+    children.map(
+      ({ name, proc, getStderr }) =>
+        new Promise((resolve, reject) => {
+          const fail = (err) => {
+            killChildren(children);
+            reject(err);
+          };
+          proc.on("error", (err) => fail(new Error(`${name} failed to start: ${err.message}`)));
+          proc.on("close", (code, signal) => {
+            if (code === 0) {
+              resolve();
+            } else {
+              const detail = getStderr().trim();
+              fail(
+                new Error(
+                  `${name} exited with ${signal ? `signal ${signal}` : `code ${code}`}${detail ? `: ${detail}` : ""}`,
+                ),
+              );
+            }
+          });
+        }),
+    ),
+  );
 }
 
 /**
@@ -38,20 +97,22 @@ function zstdCompressArgs(compression) {
  * so arbitrarily many paths and paths with spaces/quotes never touch a shell
  * or hit argv length limits.
  *
- * Returns `{ stream, done }` where `done` resolves once every child process
- * exits 0 and cleans up the manifest file.
+ * Returns `{ stream, compression, done, abort }` where `done` resolves once every
+ * child process exits 0 and cleans up the manifest file.
  */
 export function createArchiveStream({ rootDir, relativePaths, compression }) {
-  if (!relativePaths || relativePaths.length === 0) {
+  assert.ok(typeof rootDir === "string" && rootDir.length > 0, "rootDir is required");
+  if (!Array.isArray(relativePaths) || relativePaths.length === 0) {
     throw new Error("createArchiveStream requires at least one path");
   }
   const effectiveCompression = resolveCompression(compression);
-  const manifestPath = path.join(
+  const manifestPath = path.resolve(
     os.tmpdir(),
-    `jog-cache-manifest-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.lst`,
+    `jog-cache-manifest-${process.pid}-${crypto.randomBytes(8).toString("hex")}.lst`,
   );
-  // NUL-delimited manifest: safe for spaces, newlines, quotes, and special chars.
-  fs.writeFileSync(manifestPath, `${relativePaths.join("\0")}\0`);
+  // Prefix `-`-leading filenames with `./` so no tar implementation parses them as options.
+  const safePaths = relativePaths.map((p) => (p.startsWith("-") ? `./${p}` : p));
+  fs.writeFileSync(manifestPath, `${safePaths.join("\0")}\0`, { flag: "wx", mode: 0o600 });
 
   const cleanupManifest = () => {
     try {
@@ -61,32 +122,22 @@ export function createArchiveStream({ rootDir, relativePaths, compression }) {
     }
   };
 
-  const tarArgs = ["-C", rootDir, "--null", "-T", manifestPath, "-cf", "-"];
-  const tarProc = spawn("tar", tarArgs, { stdio: ["ignore", "pipe", "pipe"] });
-  let tarStderr = "";
-  tarProc.stderr.setEncoding("utf8");
-  tarProc.stderr.on("data", (chunk) => {
-    if (tarStderr.length < 8192) tarStderr += chunk;
-  });
-
-  const children = [{ name: "tar", proc: tarProc, getStderr: () => tarStderr }];
-  let outputStream = tarProc.stdout;
+  const tar = spawnTool(
+    "tar",
+    ["-C", rootDir, "--null", "-T", manifestPath, "-cf", "-"],
+    ["ignore", "pipe", "pipe"],
+  );
+  const children = [tar];
+  let outputStream = tar.proc.stdout;
 
   if (effectiveCompression !== "none") {
-    const zstdProc = spawn("zstd", zstdCompressArgs(effectiveCompression), {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    let zstdStderr = "";
-    zstdProc.stderr.setEncoding("utf8");
-    zstdProc.stderr.on("data", (chunk) => {
-      if (zstdStderr.length < 8192) zstdStderr += chunk;
-    });
-    tarProc.stdout.pipe(zstdProc.stdin);
-    zstdProc.stdin.on("error", () => {
+    const zstd = spawnTool("zstd", zstdCompressArgs(effectiveCompression), ["pipe", "pipe", "pipe"]);
+    tar.proc.stdout.pipe(zstd.proc.stdin);
+    zstd.proc.stdin.on("error", () => {
       // Upstream close handled by exit status check.
     });
-    children.push({ name: "zstd", proc: zstdProc, getStderr: () => zstdStderr });
-    outputStream = zstdProc.stdout;
+    children.push(zstd);
+    outputStream = zstd.proc.stdout;
   }
 
   const out = new PassThrough();
@@ -100,26 +151,7 @@ export function createArchiveStream({ rootDir, relativePaths, compression }) {
     outputStream.on("end", resolve);
   });
 
-  const done = Promise.all(
-    children.map(
-      ({ name, proc, getStderr }) =>
-        new Promise((resolve, reject) => {
-          proc.on("error", (err) => reject(new Error(`${name} failed to start: ${err.message}`)));
-          proc.on("close", (code, signal) => {
-            if (code === 0) {
-              resolve();
-            } else {
-              const detail = getStderr().trim();
-              reject(
-                new Error(
-                  `${name} exited with ${signal ? `signal ${signal}` : `code ${code}`}${detail ? `: ${detail}` : ""}`,
-                ),
-              );
-            }
-          });
-        }),
-    ),
-  ).finally(cleanupManifest);
+  const done = waitForChildren(children).finally(cleanupManifest);
 
   Promise.all([streamEnded, done]).then(
     () => {
@@ -131,15 +163,7 @@ export function createArchiveStream({ rootDir, relativePaths, compression }) {
   );
 
   const abort = () => {
-    for (const { proc } of children) {
-      if (!proc.killed) {
-        try {
-          proc.kill("SIGKILL");
-        } catch {
-          // Ignore already exited
-        }
-      }
-    }
+    killChildren(children);
     if (!out.destroyed) out.destroy();
     cleanupManifest();
   };
@@ -155,75 +179,66 @@ export function createArchiveStream({ rootDir, relativePaths, compression }) {
  * tar refuse `..` path traversal and leading `/` escapes.
  */
 export async function extractArchiveStream({ inputStream, extractRoot, compression }) {
+  assert.ok(typeof extractRoot === "string" && extractRoot.length > 0, "extractRoot is required");
+  const codec = compression || "none";
+  if (!VALID_COMPRESSIONS.has(codec)) {
+    if (!inputStream.destroyed) inputStream.destroy();
+    throw new Error(`Unsupported cache archive compression '${codec}'`);
+  }
+  if (codec !== "none" && !hasZstd()) {
+    if (!inputStream.destroyed) inputStream.destroy();
+    throw new Error(`Cannot decompress '${codec}' cache archive: 'zstd' is not installed`);
+  }
+
   fs.mkdirSync(extractRoot, { recursive: true });
 
   // GNU tar and BSD tar both refuse `..` traversal without `-P`.
   // `--no-same-owner` avoids root-chown surprises while preserving executable modes.
-  const tarArgs = ["-C", extractRoot, "--no-same-owner", "-xf", "-"];
-  const tarProc = spawn("tar", tarArgs, { stdio: ["pipe", "ignore", "pipe"] });
-  let tarStderr = "";
-  tarProc.stderr.setEncoding("utf8");
-  tarProc.stderr.on("data", (chunk) => {
-    if (tarStderr.length < 8192) tarStderr += chunk;
-  });
+  const tar = spawnTool(
+    "tar",
+    ["-C", extractRoot, "--no-same-owner", "-xf", "-"],
+    ["pipe", "ignore", "pipe"],
+  );
+  const children = [tar];
+  let writerStream = tar.proc.stdin;
 
-  const children = [{ name: "tar", proc: tarProc, getStderr: () => tarStderr }];
-  let writerStream = tarProc.stdin;
-
-  if (compression && compression !== "none") {
-    if (!hasZstd()) {
-      tarProc.kill("SIGKILL");
-      throw new Error(`Cannot decompress '${compression}' cache archive: 'zstd' is not installed`);
-    }
-    const zstdProc = spawn("zstd", ["-d", "-T0", "-c"], {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    let zstdStderr = "";
-    zstdProc.stderr.setEncoding("utf8");
-    zstdProc.stderr.on("data", (chunk) => {
-      if (zstdStderr.length < 8192) zstdStderr += chunk;
-    });
-    zstdProc.stdout.pipe(tarProc.stdin);
-    tarProc.stdin.on("error", () => {
+  if (codec !== "none") {
+    const zstd = spawnTool("zstd", ["-d", "-T0", "-c"], ["pipe", "pipe", "pipe"]);
+    zstd.proc.stdout.pipe(tar.proc.stdin);
+    tar.proc.stdin.on("error", () => {
       // Handled by exit status check.
     });
-    children.push({ name: "zstd", proc: zstdProc, getStderr: () => zstdStderr });
-    writerStream = zstdProc.stdin;
+    children.push(zstd);
+    writerStream = zstd.proc.stdin;
   }
 
   writerStream.on("error", () => {
     // Handled by process close / stream error.
   });
 
-  const killAll = () => {
-    for (const { proc } of children) {
-      if (!proc.killed) {
-        try {
-          proc.kill("SIGKILL");
-        } catch {
-          // Ignore already exited
-        }
-      }
-    }
-  };
-
   let streamedBytes = 0;
   let streamEndedCleanly = false;
 
   const pipeDone = new Promise((resolve, reject) => {
+    let settled = false;
     const fail = (err) => {
+      if (settled) return;
+      settled = true;
       if (!writerStream.destroyed) writerStream.destroy(err);
-      killAll();
+      killChildren(children);
       reject(err);
     };
     inputStream.on("error", (err) => fail(new Error(`Cache download stream broke: ${err.message}`)));
     inputStream.on("end", () => {
       streamEndedCleanly = true;
       writerStream.end();
-      resolve();
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
     });
     inputStream.on("close", () => {
-      if (!streamEndedCleanly && inputStream.complete === false) {
+      if (!streamEndedCleanly) {
         fail(new Error("Cache download stream closed prematurely before EOF"));
       }
     });
@@ -233,26 +248,7 @@ export async function extractArchiveStream({ inputStream, extractRoot, compressi
     });
   });
 
-  const procsDone = Promise.all(
-    children.map(
-      ({ name, proc, getStderr }) =>
-        new Promise((resolve, reject) => {
-          proc.on("error", (err) => reject(new Error(`${name} failed to start: ${err.message}`)));
-          proc.on("close", (code, signal) => {
-            if (code === 0) {
-              resolve();
-            } else {
-              const detail = getStderr().trim();
-              reject(
-                new Error(
-                  `${name} exited with ${signal ? `signal ${signal}` : `code ${code}`}${detail ? `: ${detail}` : ""}`,
-                ),
-              );
-            }
-          });
-        }),
-    ),
-  );
+  const procsDone = waitForChildren(children);
 
   try {
     await Promise.all([pipeDone, procsDone]);
@@ -260,7 +256,7 @@ export async function extractArchiveStream({ inputStream, extractRoot, compressi
     inputStream.unpipe(writerStream);
     if (!inputStream.destroyed) inputStream.destroy();
     if (!writerStream.destroyed) writerStream.destroy();
-    killAll();
+    killChildren(children);
     throw err;
   }
   return { streamedBytes };

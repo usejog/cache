@@ -1,4 +1,4 @@
-import { pathToFileURL } from "node:url";
+import assert from "node:assert/strict";
 
 import { extractArchiveStream } from "./archive.mjs";
 import { requestRestore } from "./client.mjs";
@@ -6,7 +6,6 @@ import { resolveExtractRoot } from "./paths.mjs";
 import {
   STATE_COMPRESSION,
   STATE_EXACT_HIT,
-  STATE_MATCHED_KEY,
   STATE_PATHS,
   STATE_PRIMARY_KEY,
   STATE_SHARE,
@@ -22,11 +21,15 @@ import {
   getInput,
   getMultilineInput,
   info,
+  isMainModule,
   notice,
+  resolveHomeDir,
   resolveJogCacheEndpoint,
   resolveWorkspace,
   saveState,
   setOutput,
+  validateCacheKey,
+  validateRestoreKeys,
   warning,
 } from "./runtime.mjs";
 
@@ -45,7 +48,7 @@ function describeSource(source) {
   }
 }
 
-export async function runRestore(env = process.env) {
+function parseRestoreInputs(env) {
   const pathPatterns = getMultilineInput("path", { required: true }, env);
   const primaryKey = getInput("key", { required: true }, env);
   const restoreKeys = getMultilineInput("restore-keys", {}, env);
@@ -54,6 +57,11 @@ export async function runRestore(env = process.env) {
   const compression = getInput("compression", { defaultValue: "zstd" }, env);
   const lookupOnly = getBooleanInput("lookup-only", { defaultValue: false }, env);
   const failOnMiss = getBooleanInput("fail-on-cache-miss", { defaultValue: false }, env);
+  // Validate `save-always` eagerly so a typo fails now instead of in the post step.
+  getBooleanInput("save-always", { defaultValue: false }, env);
+
+  validateCacheKey(primaryKey, "key");
+  validateRestoreKeys(restoreKeys);
 
   if (!VALID_SHARES.has(share)) {
     throw new Error(`Invalid input 'share': '${share}'. Expected one of: branch, shared, private.`);
@@ -65,27 +73,45 @@ export async function runRestore(env = process.env) {
     throw new Error(`Invalid input 'compression': '${compression}'. Expected one of: zstd, zstd-fast, none.`);
   }
 
-  // Persist inputs for the post-job save step.
-  saveState(STATE_PRIMARY_KEY, primaryKey, env);
-  saveState(STATE_PATHS, pathPatterns.join("\n"), env);
-  saveState(STATE_SHARE, share, env);
-  saveState(STATE_COMPRESSION, compression, env);
-  saveState(STATE_EXACT_HIT, "false", env);
-  saveState(STATE_SKIP_SAVE, lookupOnly ? "true" : "false", env);
+  return { pathPatterns, primaryKey, restoreKeys, share, crossBranch, compression, lookupOnly, failOnMiss };
+}
 
-  const emitMissOutputs = () => {
-    setOutput("cache-hit", "false", env);
+export async function runRestore(env = process.env, clientOptions = {}) {
+  let inputs;
+  try {
+    inputs = parseRestoreInputs(env);
+  } catch (err) {
+    if (err instanceof assert.AssertionError) throw err;
+    // Prevent a post-step `save-always: true` from running after a restore input error.
+    saveState(STATE_SKIP_SAVE, "true", env);
+    throw err;
+  }
+
+  const { pathPatterns, primaryKey, restoreKeys, share, crossBranch, compression, lookupOnly, failOnMiss } = inputs;
+
+  const persistPostState = ({ skipSave, exactHit = false }) => {
+    saveState(STATE_PRIMARY_KEY, primaryKey, env);
+    saveState(STATE_PATHS, pathPatterns.join("\n"), env);
+    saveState(STATE_SHARE, share, env);
+    saveState(STATE_COMPRESSION, compression, env);
+    saveState(STATE_EXACT_HIT, exactHit ? "true" : "false", env);
+    saveState(STATE_SKIP_SAVE, skipSave ? "true" : "false", env);
+  };
+
+  const emitOutputs = ({ hit, matchedKey = "", matchedScope = "", source = "none", sizeBytes = 0 }) => {
+    const safeBytes = Number.isFinite(Number(sizeBytes)) && Number(sizeBytes) > 0 ? Math.trunc(Number(sizeBytes)) : 0;
+    setOutput("cache-hit", hit ? "true" : "false", env);
     setOutput("cache-primary-key", primaryKey, env);
-    setOutput("cache-matched-key", "", env);
-    setOutput("cache-matched-scope", "", env);
-    setOutput("cache-source", "none", env);
-    setOutput("cache-size-bytes", "0", env);
+    setOutput("cache-matched-key", matchedKey, env);
+    setOutput("cache-matched-scope", matchedScope, env);
+    setOutput("cache-source", source, env);
+    setOutput("cache-size-bytes", String(safeBytes), env);
   };
 
   const endpoint = resolveJogCacheEndpoint(env);
   if (!endpoint) {
-    emitMissOutputs();
-    saveState(STATE_SKIP_SAVE, "true", env);
+    emitOutputs({ hit: false });
+    persistPostState({ skipSave: true });
     const msg = "@usejog/cache: Jog host cache endpoint not detected (non-Jog runner); treating as cache miss.";
     if (failOnMiss) {
       throw new Error(msg);
@@ -104,9 +130,12 @@ export async function runRestore(env = process.env) {
       restoreKeys,
       crossBranch,
       lookupOnly,
+      ...clientOptions,
     });
   } catch (err) {
-    emitMissOutputs();
+    if (err instanceof assert.AssertionError) throw err;
+    emitOutputs({ hit: false });
+    persistPostState({ skipSave: lookupOnly || failOnMiss });
     if (failOnMiss) {
       throw new Error(`@usejog/cache restore failed: ${err.message}`);
     }
@@ -115,8 +144,8 @@ export async function runRestore(env = process.env) {
   }
 
   if (result.kind === "disabled" || result.kind === "not_configured") {
-    emitMissOutputs();
-    saveState(STATE_SKIP_SAVE, "true", env);
+    emitOutputs({ hit: false });
+    persistPostState({ skipSave: true });
     const msg =
       result.kind === "disabled"
         ? "@usejog/cache: blob cache is not enabled for this organization; skipping."
@@ -128,8 +157,20 @@ export async function runRestore(env = process.env) {
     return { hit: false, source: "none", reason: result.kind };
   }
 
+  if (result.kind === "narrowed") {
+    emitOutputs({ hit: false });
+    persistPostState({ skipSave: true });
+    const msg = "@usejog/cache: restore refused for narrowed job.";
+    if (failOnMiss) {
+      throw new Error(msg);
+    }
+    warning(`${msg} Continuing without cache.`);
+    return { hit: false, source: "none", reason: "narrowed" };
+  }
+
   if (result.kind === "error") {
-    emitMissOutputs();
+    emitOutputs({ hit: false });
+    persistPostState({ skipSave: lookupOnly || failOnMiss });
     if (failOnMiss) {
       throw new Error(`@usejog/cache restore failed (${result.code}): ${result.message}`);
     }
@@ -138,7 +179,8 @@ export async function runRestore(env = process.env) {
   }
 
   if (result.kind === "miss") {
-    emitMissOutputs();
+    emitOutputs({ hit: false });
+    persistPostState({ skipSave: lookupOnly || failOnMiss });
     if (result.skippedLowerTiersForProtected) {
       info(
         `Cache miss for key "${primaryKey}" (protected branch skipped lower-tier cross-branch entries for safety).`,
@@ -153,15 +195,14 @@ export async function runRestore(env = process.env) {
   }
 
   if (result.kind === "lookup_hit") {
-    const exactStr = result.exactMatch ? "true" : "false";
-    setOutput("cache-hit", exactStr, env);
-    setOutput("cache-primary-key", primaryKey, env);
-    setOutput("cache-matched-key", result.matchedKey, env);
-    setOutput("cache-matched-scope", result.matchedScope, env);
-    setOutput("cache-source", "lookup", env);
-    setOutput("cache-size-bytes", String(result.compressedBytes || 0), env);
-    saveState(STATE_MATCHED_KEY, result.matchedKey, env);
-    saveState(STATE_EXACT_HIT, exactStr, env);
+    emitOutputs({
+      hit: result.exactMatch,
+      matchedKey: result.matchedKey,
+      matchedScope: result.matchedScope,
+      source: "lookup",
+      sizeBytes: result.compressedBytes,
+    });
+    persistPostState({ skipSave: true, exactHit: result.exactMatch });
     const matchKind = result.exactMatch ? "exact match" : "prefix match";
     const sharedNote = result.viaShared ? ", shared cross-branch" : "";
     info(
@@ -175,9 +216,11 @@ export async function runRestore(env = process.env) {
     };
   }
 
-  // Streaming restore (`result.kind === "stream_hit"`).
+  assert.equal(result.kind, "stream_hit", `unexpected restore result kind: ${result.kind}`);
+
   const workspace = resolveWorkspace(env);
-  const extractRoot = resolveExtractRoot(pathPatterns, workspace);
+  const homeDir = resolveHomeDir(env);
+  const extractRoot = resolveExtractRoot(pathPatterns, workspace, homeDir);
   let streamedBytes = 0;
   try {
     ({ streamedBytes } = await extractArchiveStream({
@@ -186,7 +229,9 @@ export async function runRestore(env = process.env) {
       compression: result.compression,
     }));
   } catch (err) {
-    emitMissOutputs();
+    if (err instanceof assert.AssertionError) throw err;
+    emitOutputs({ hit: false });
+    persistPostState({ skipSave: lookupOnly || failOnMiss });
     if (failOnMiss) {
       throw new Error(`@usejog/cache restore extraction failed: ${err.message}`);
     }
@@ -196,15 +241,14 @@ export async function runRestore(env = process.env) {
 
   const elapsedMs = Math.max(1, Date.now() - startedAt);
   const bytes = streamedBytes || result.compressedBytes;
-  const exactStr = result.exactMatch ? "true" : "false";
-  setOutput("cache-hit", exactStr, env);
-  setOutput("cache-primary-key", primaryKey, env);
-  setOutput("cache-matched-key", result.matchedKey, env);
-  setOutput("cache-matched-scope", result.matchedScope, env);
-  setOutput("cache-source", result.source, env);
-  setOutput("cache-size-bytes", String(bytes || 0), env);
-  saveState(STATE_MATCHED_KEY, result.matchedKey, env);
-  saveState(STATE_EXACT_HIT, exactStr, env);
+  emitOutputs({
+    hit: result.exactMatch,
+    matchedKey: result.matchedKey,
+    matchedScope: result.matchedScope,
+    source: result.source,
+    sizeBytes: bytes,
+  });
+  persistPostState({ skipSave: lookupOnly, exactHit: result.exactMatch });
 
   const matchKind = result.exactMatch ? "exact match" : "prefix match";
   const sharedNote = result.viaShared ? ", shared cross-branch" : "";
@@ -222,7 +266,7 @@ export async function runRestore(env = process.env) {
   };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
   runRestore().catch((err) => {
     error(err instanceof Error ? err.message : String(err));
     process.exitCode = 1;

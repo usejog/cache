@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - name: Check ESM syntax and action entrypoints
+        run: |
+          for file in dist/*.mjs test/*.test.mjs; do
+            node --check "$file"
+          done
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const actions = [
+              { rel: "action.yml", requirePost: true },
+              { rel: "restore/action.yml", requirePost: false },
+              { rel: "save/action.yml", requirePost: false },
+            ];
+            for (const { rel, requirePost } of actions) {
+              const text = fs.readFileSync(rel, "utf8");
+              if (!/^  using: "node24"$/m.test(text)) {
+                throw new Error(`${rel}: expected runs.using to be "node24"`);
+              }
+              const mainMatch = text.match(/^  main: "([^"]+)"$/m);
+              if (!mainMatch) {
+                throw new Error(`${rel}: missing runs.main`);
+              }
+              if (!fs.existsSync(path.resolve(path.dirname(rel), mainMatch[1]))) {
+                throw new Error(`${rel}: missing main target ${mainMatch[1]}`);
+              }
+              const postMatch = text.match(/^  post: "([^"]+)"$/m);
+              if (requirePost && !postMatch) {
+                throw new Error(`${rel}: missing runs.post`);
+              }
+              if (postMatch && !fs.existsSync(path.resolve(path.dirname(rel), postMatch[1]))) {
+                throw new Error(`${rel}: missing post target ${postMatch[1]}`);
+              }
+            }
+            console.log("Verified action.yml entrypoints.");
+          '
+      - name: Run unit tests
+        run: |
+          zstd --version
+          node --test test/cache.test.mjs
