@@ -1,69 +1,65 @@
 name: "Jog Cache"
-description: "Fast 3-tier build caching on Jog runners (local host NVMe, same-DC peers, and R2) with safe cross-branch sharing."
+description: "Fast 3-tier build caching on Jog runners (host NVMe, same-DC peers, R2) with safe PR sharing and protected promotion."
 author: "Jog"
 branding:
   icon: "zap"
   color: "orange"
 inputs:
   path:
-    description: "A list of files, directories, and wildcard patterns to cache and restore (supports !exclusions and ~)."
+    description: "Files, directories, and glob patterns to cache and restore (multiline; supports ~ and ordered !exclusions)."
     required: true
   key:
-    description: "An explicit key for restoring and saving the cache (up to 512 UTF-8 bytes; no commas or control characters)."
+    description: "Primary cache key (up to 512 UTF-8 bytes; no commas or ASCII control characters)."
     required: true
   restore-keys:
-    description: "An ordered multiline list of up to 16 prefix-matched keys to use for restoring a stale cache when no exact match is found."
+    description: "Ordered multiline list of up to 16 fallback prefix keys used when key has no exact match."
     required: false
     default: ""
   share:
-    description: "Who may read entries saved by this step: branch (default), shared (cross-branch opt-in), or private (exact scope only)."
+    description: "Who on your tier can read entries saved by this step: branch (default), pr (same-repo PRs and internal branches), or private (exact scope only)."
     required: false
     default: "branch"
   cross-branch:
-    description: "Whether restore consults other internal PRs' and branches' shared entries: exact (default), all (exact + restore-keys), or none."
+    description: "Whether restore reads share: pr entries from other same-repo PRs and branches: exact (default), prefix (includes restore-keys), or off."
     required: false
     default: "exact"
-  share-with-protected:
-    description: "Mark entries saved from a same-repo PR, branch push, or merge queue as eligible for main / protected branches (requires org/repo PR-to-protected policy; cannot combine with share: private)."
+  promote:
+    description: "Warm main and protected branches from clean builds (requires org/repo policy): off (default), exact, or prefix. Cannot combine with share: private."
     required: false
-    default: "false"
-  protected-read-pr:
-    description: "Whether a protected branch (main, configured protected patterns) may restore eligible share-with-protected PR entries: none (default), exact, or all."
-    required: false
-    default: "none"
+    default: "off"
   compression:
-    description: "Archive compression algorithm: zstd (default), zstd-fast, or none."
+    description: "Archive compression: zstd (default), zstd-fast, or none."
     required: false
     default: "zstd"
   lookup-only:
-    description: "Check if a cache entry exists for the given input(s) without downloading it or saving in the post step."
+    description: "Check for a matching cache entry without downloading it or saving in the post step."
     required: false
     default: "false"
   fail-on-cache-miss:
-    description: "Fail the workflow step if no cache entry is found."
+    description: "Fail the step if neither key nor any restore-keys prefix matches."
     required: false
     default: "false"
   save-always:
-    description: "Run the post step to save the cache even if another step before it fails."
+    description: "Run the post-job save step even if an earlier step in the job failed."
     required: false
     default: "false"
   job-status:
-    description: "Internal: the runner supplies the current job status to the post step."
+    description: "Internal: passed by the runner to enforce save-always. Do not set manually."
     required: false
     default: ${{ job.status }}
 outputs:
   cache-hit:
-    description: "A boolean string ('true' or 'false') indicating an exact match was found for the primary key."
+    description: "'true' on an exact match for key; 'false' on a restore-keys prefix match or miss."
   cache-primary-key:
     description: "The primary key evaluated during restore."
   cache-matched-key:
-    description: "The key of the restored cache entry, if any."
+    description: "The key of the matched cache entry, or empty on a miss."
   cache-matched-scope:
-    description: "The verified branch/scope of the restored cache entry, if any."
+    description: "The verified branch or scope of the matched entry, or empty on a miss."
   cache-source:
-    description: "Where the restored cache came from: host, peer, r2, lookup, or none."
+    description: "Where the entry came from: host, peer, r2, lookup, or none."
   cache-size-bytes:
-    description: "Compressed size in bytes of the matched or restored cache entry (0 on miss)."
+    description: "Compressed size in bytes of the matched entry (0 on a miss)."
 runs:
   using: "node24"
   main: "dist/restore.mjs"

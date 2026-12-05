@@ -1,53 +1,49 @@
 name: "Jog Cache Restore"
-description: "Restore cached build artifacts from Jog's 3-tier cache (local host NVMe, same-DC peers, and R2) without a post-save step."
+description: "Restore cached build artifacts from Jog's 3-tier cache (host NVMe, same-DC peers, R2) without a post-save step."
 author: "Jog"
 branding:
   icon: "download"
   color: "orange"
 inputs:
   path:
-    description: "A list of files, directories, and wildcard patterns to restore (supports !exclusions and ~)."
+    description: "Files, directories, and glob patterns to restore (multiline; supports ~ and ordered !exclusions)."
     required: true
   key:
-    description: "An explicit key for restoring the cache (up to 512 UTF-8 bytes; no commas or control characters)."
+    description: "Primary cache key (up to 512 UTF-8 bytes; no commas or ASCII control characters)."
     required: true
   restore-keys:
-    description: "An ordered multiline list of up to 16 prefix-matched keys to use if no exact hit occurred."
+    description: "Ordered multiline list of up to 16 fallback prefix keys used when key has no exact match."
     required: false
     default: ""
   cross-branch:
-    description: "Whether restore consults other internal PRs' and branches' shared entries: exact (default), all (exact + restore-keys), or none."
+    description: "Whether restore reads share: pr entries from other same-repo PRs and branches: exact (default), prefix (includes restore-keys), or off."
     required: false
     default: "exact"
-  share-with-protected:
-    description: "Set to true when pairing this restore with a share-with-protected: true save under merged_only policy so restore skips unverified PR/earlier-commit caches."
+  promote:
+    description: "Protected-branch promotion mode (requires org/repo policy): off (default), exact, or prefix. Keeps non-protected restores clean for a paired save with promote: true, and lets protected branches restore promoted entries."
     required: false
-    default: "false"
-  protected-read-pr:
-    description: "Whether a protected branch (main, configured protected patterns) may restore eligible share-with-protected PR entries: none (default), exact, or all."
-    required: false
-    default: "none"
+    default: "off"
   lookup-only:
-    description: "Check if a cache entry exists without downloading it."
+    description: "Check for a matching cache entry without downloading it."
     required: false
     default: "false"
   fail-on-cache-miss:
-    description: "Fail the step if no cache entry is found."
+    description: "Fail the step if neither key nor any restore-keys prefix matches."
     required: false
     default: "false"
 outputs:
   cache-hit:
-    description: "A boolean string ('true' or 'false') indicating an exact match was found for the primary key."
+    description: "'true' on an exact match for key; 'false' on a restore-keys prefix match or miss."
   cache-primary-key:
     description: "The primary key evaluated during restore."
   cache-matched-key:
-    description: "The key of the restored cache entry, if any."
+    description: "The key of the matched cache entry, or empty on a miss."
   cache-matched-scope:
-    description: "The verified branch/scope of the restored cache entry, if any."
+    description: "The verified branch or scope of the matched entry, or empty on a miss."
   cache-source:
-    description: "Where the restored cache came from: host, peer, r2, lookup, or none."
+    description: "Where the entry came from: host, peer, r2, lookup, or none."
   cache-size-bytes:
-    description: "Compressed size in bytes of the matched or restored cache entry (0 on miss)."
+    description: "Compressed size in bytes of the matched entry (0 on a miss)."
 runs:
   using: "node24"
   main: "../dist/restore.mjs"
