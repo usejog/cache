@@ -1,31 +1,31 @@
 name: "Jog Cache Save"
-description: "Save build artifacts to Jog's 3-tier cache (local host NVMe, same-DC peers, and R2)."
+description: "Save build artifacts to Jog's 3-tier cache (host NVMe, same-DC peers, R2)."
 author: "Jog"
 branding:
   icon: "upload"
   color: "orange"
 inputs:
   path:
-    description: "A list of files, directories, and wildcard patterns to save (supports !exclusions and ~)."
+    description: "Files, directories, and glob patterns to save (multiline; supports ~ and ordered !exclusions)."
     required: true
   key:
-    description: "An explicit key for saving the cache (up to 512 UTF-8 bytes; no commas or control characters)."
+    description: "Primary cache key (up to 512 UTF-8 bytes; no commas or ASCII control characters)."
     required: true
   share:
-    description: "Who may read the saved entry: branch (default), shared (PR-to-PR / cross-branch opt-in), or private (exact scope only)."
+    description: "Who on your tier can read the saved entry: branch (default), pr (same-repo PRs and internal branches), or private (exact scope only)."
     required: false
     default: "branch"
-  share-with-protected:
-    description: "Mark entries saved from a same-repo PR, branch push, or merge queue as eligible for main / protected branches (requires org/repo PR-to-protected policy; cannot combine with share: private)."
+  promote:
+    description: "Mark the saved entry eligible to warm main and protected branches (requires org/repo policy; cannot combine with share: private)."
     required: false
     default: "false"
   compression:
-    description: "Archive compression algorithm: zstd (default), zstd-fast, or none."
+    description: "Archive compression: zstd (default), zstd-fast, or none."
     required: false
     default: "zstd"
 outputs:
   cache-saved:
-    description: "A boolean string ('true' or 'false') indicating whether a new cache entry was committed."
+    description: "'true' if a new entry was committed; 'false' if skipped."
 runs:
   using: "node24"
   main: "../dist/save.mjs"

@@ -5,10 +5,56 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-export const VALID_SHARES = new Set(["branch", "shared", "private"]);
-export const VALID_CROSS_BRANCH = new Set(["exact", "all", "none"]);
-export const VALID_PROTECTED_READ_PR = new Set(["none", "exact", "all"]);
+export const VALID_SHARES = new Set(["branch", "pr", "private"]);
+export const VALID_MATCH_MODES = new Set(["off", "exact", "prefix"]);
 export const VALID_COMPRESSIONS = new Set(["zstd", "zstd-fast", "none"]);
+
+export function shareToWire(share) {
+  assert.ok(VALID_SHARES.has(share), `invalid share value: ${share}`);
+  return share === "pr" ? "shared" : share;
+}
+
+export function wireToShare(wire) {
+  return wire === "shared" ? "pr" : String(wire);
+}
+
+export function matchModeToWire(mode) {
+  assert.ok(VALID_MATCH_MODES.has(mode), `invalid match mode: ${mode}`);
+  if (mode === "off") return "none";
+  if (mode === "prefix") return "all";
+  return "exact";
+}
+
+export function validateShareInput(share) {
+  if (!VALID_SHARES.has(share)) {
+    const hint = share === "shared" ? " (use 'pr' to share across same-repo PRs and internal branches)" : "";
+    throw new Error(`Invalid input 'share': '${share}'. Expected one of: branch, pr, private${hint}.`);
+  }
+}
+
+export function validateMatchModeInput(name, value) {
+  if (!VALID_MATCH_MODES.has(value)) {
+    let hint = "";
+    if (name === "cross-branch") {
+      hint = value === "all" ? " (use 'prefix' to include restore-keys)" : value === "none" ? " (use 'off')" : "";
+    } else if (name === "promote") {
+      hint =
+        value === "true"
+          ? " (use 'exact' to match exact keys or 'prefix' to include restore-keys)"
+          : value === "false"
+            ? " (use 'off')"
+            : "";
+    }
+    const order = name === "cross-branch" ? "exact, prefix, off" : "off, exact, prefix";
+    throw new Error(`Invalid input '${name}': '${value}'. Expected one of: ${order}${hint}.`);
+  }
+}
+
+export function validateCompressionInput(compression) {
+  if (!VALID_COMPRESSIONS.has(compression)) {
+    throw new Error(`Invalid input 'compression': '${compression}'. Expected one of: zstd, zstd-fast, none.`);
+  }
+}
 
 // Jog cache protocol key and restore-key limits.
 export const MAX_KEY_BYTES = 512;
@@ -21,7 +67,7 @@ export const STATE_EXACT_HIT = "JOG_CACHE_EXACT_HIT";
 export const STATE_SKIP_SAVE = "JOG_CACHE_SKIP_SAVE";
 export const STATE_PATHS = "JOG_CACHE_PATHS";
 export const STATE_SHARE = "JOG_CACHE_SHARE";
-export const STATE_SHARE_WITH_PROTECTED = "JOG_CACHE_SHARE_WITH_PROTECTED";
+export const STATE_PROMOTE = "JOG_CACHE_PROMOTE";
 export const STATE_COMPRESSION = "JOG_CACHE_COMPRESSION";
 
 export function getInput(name, { required = false, defaultValue = "" } = {}, env = process.env) {
@@ -29,7 +75,8 @@ export function getInput(name, { required = false, defaultValue = "" } = {}, env
   assert.ok(env && typeof env === "object", "env must be an object");
   const key = `INPUT_${name.replace(/ /g, "_").toUpperCase()}`;
   const raw = env[key];
-  const val = raw === undefined ? defaultValue : String(raw).trim();
+  const trimmed = raw === undefined ? "" : String(raw).trim();
+  const val = trimmed.length === 0 ? defaultValue : trimmed;
   if (required && val.length === 0) {
     throw new Error(`Input required and not supplied: ${name}`);
   }

@@ -96,8 +96,12 @@ async function withMockHostCache(fn) {
     restoreCalls: 0,
     source: "host",
     visibilityClamp: "none",
+    lastCheckShare: "",
     lastCheckShareWithProtected: false,
+    lastSaveShare: "",
     lastSaveShareWithProtected: false,
+    lastSaveHasShareWithProtectedHeader: false,
+    lastRestoreCrossBranch: "",
     lastRestoreProtectedReadPr: "none",
     lastRestoreShareWithProtected: false,
   };
@@ -141,6 +145,12 @@ async function withMockHostCache(fn) {
       const chunks = [];
       for await (const c of req) chunks.push(c);
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (!["branch", "shared", "private"].includes(body.share)) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_share" }));
+        return;
+      }
+      state.lastCheckShare = body.share;
       state.lastCheckShareWithProtected = Boolean(body.share_with_protected);
       res.writeHead(200, { "Content-Type": "application/json" });
       if (state.saveStatusOverride === "in_progress_check") {
@@ -185,6 +195,13 @@ async function withMockHostCache(fn) {
         key = decodeURIComponent(key);
       }
       const share = String(req.headers["x-jog-cache-share"] || "branch");
+      if (!["branch", "shared", "private"].includes(share)) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_share" }));
+        return;
+      }
+      state.lastSaveShare = share;
+      state.lastSaveHasShareWithProtectedHeader = req.headers["x-jog-cache-share-with-protected"] !== undefined;
       const shareWithProtected = String(req.headers["x-jog-cache-share-with-protected"] || "").toLowerCase() === "true";
       state.lastSaveShareWithProtected = shareWithProtected;
       const compression = String(req.headers["x-jog-cache-compression"] || "none");
@@ -262,6 +279,17 @@ async function withMockHostCache(fn) {
       const chunks = [];
       for await (const c of req) chunks.push(c);
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (!["exact", "all", "none"].includes(body.cross_branch)) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_cross_branch" }));
+        return;
+      }
+      if (!["none", "exact", "all"].includes(body.protected_read_pr || "none")) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_protected_read_pr" }));
+        return;
+      }
+      state.lastRestoreCrossBranch = body.cross_branch;
       state.lastRestoreProtectedReadPr = body.protected_read_pr || "none";
       state.lastRestoreShareWithProtected = Boolean(body.share_with_protected);
 
@@ -375,7 +403,7 @@ test("round-trip save and restore preserves files, exec mode, !exclusions, and u
         INPUT_PATH: "build\n!build/tmp",
         INPUT_KEY: "rust-linux-hash1",
         "INPUT_RESTORE-KEYS": "rust-linux-",
-        INPUT_SHARE: "shared",
+        INPUT_SHARE: "pr",
         "INPUT_CROSS-BRANCH": "exact",
         INPUT_COMPRESSION: "zstd",
       };
@@ -617,9 +645,9 @@ test("save statuses: already_exists, in_progress, exceeds_repo_limit, pending_mi
       assert.equal((await runSave({ ...baseEnv, INPUT_PATH: "missing-path" })).reason, "no_paths");
 
       state.visibilityClamp = "untrusted_run_clamped";
-      const clamped = await runSave({ ...baseEnv, INPUT_KEY: "k-clamped", INPUT_SHARE: "shared" });
+      const clamped = await runSave({ ...baseEnv, INPUT_KEY: "k-clamped", INPUT_SHARE: "pr" });
       assert.equal(clamped.saved, true);
-      assert.equal(clamped.visibility, "branch");
+      assert.equal(clamped.share, "branch");
       assert.equal(clamped.visibilityClamp, "untrusted_run_clamped");
       state.visibilityClamp = "none";
 
@@ -1246,7 +1274,7 @@ test("hasZstd() === false falls back to none for archive creation and rejects zs
   });
 });
 
-test("share-with-protected and protected-read-pr validate inputs, persist post-state, and round-trip headers", async () => {
+test("share, cross-branch, and promote validate inputs, map wire fields, persist state, and round-trip headers", async () => {
   await withTempDir("jog-pr-protected-", async (tmp) => {
     await withMockHostCache(async ({ origin, state }) => {
       fs.writeFileSync(path.join(tmp, "artifact.txt"), "built-in-pr");
@@ -1259,30 +1287,55 @@ test("share-with-protected and protected-read-pr validate inputs, persist post-s
         INPUT_KEY: "pr-to-prot-k1",
       };
 
-      // 1. Validation rejects invalid protected-read-pr and private + share-with-protected.
+      // 1. Validation gives actionable hints and rejects private + promote.
       await assert.rejects(
-        () => runRestore({ ...baseEnv, "INPUT_PROTECTED-READ-PR": "always" }),
-        /Invalid input 'protected-read-pr'/,
+        () => runRestore({ ...baseEnv, INPUT_SHARE: "shared" }),
+        /Expected one of: branch, pr, private \(use 'pr'/,
       );
       await assert.rejects(
-        () => runRestore({ ...baseEnv, INPUT_SHARE: "private", "INPUT_SHARE-WITH-PROTECTED": "true" }),
-        /'share: private' cannot be combined with 'share-with-protected: true'/,
+        () => runSave({ ...baseEnv, INPUT_SHARE: "shared" }),
+        /Expected one of: branch, pr, private \(use 'pr'/,
       );
       await assert.rejects(
-        () => runSave({ ...baseEnv, INPUT_SHARE: "private", "INPUT_SHARE-WITH-PROTECTED": "true" }),
-        /'share: private' cannot be combined with 'share-with-protected: true'/,
+        () => runRestore({ ...baseEnv, "INPUT_CROSS-BRANCH": "all" }),
+        /Expected one of: exact, prefix, off \(use 'prefix'/,
+      );
+      await assert.rejects(
+        () => runRestore({ ...baseEnv, "INPUT_CROSS-BRANCH": "none" }),
+        /Expected one of: exact, prefix, off \(use 'off'\)/,
+      );
+      await assert.rejects(
+        () => runRestore({ ...baseEnv, INPUT_PROMOTE: "true" }),
+        /Expected one of: off, exact, prefix \(use 'exact'/,
+      );
+      await assert.rejects(
+        () => runRestore({ ...baseEnv, INPUT_PROMOTE: "false" }),
+        /Expected one of: off, exact, prefix \(use 'off'\)/,
+      );
+      await assert.rejects(
+        () => runSave({ ...baseEnv, INPUT_PROMOTE: "exact" }),
+        /On usejog\/cache\/save, expected 'true' or 'false'/,
+      );
+      await assert.rejects(
+        () => runRestore({ ...baseEnv, INPUT_SHARE: "private", INPUT_PROMOTE: "exact" }),
+        /'share: private' cannot be combined with 'promote: exact'/,
+      );
+      await assert.rejects(
+        () => runSave({ ...baseEnv, INPUT_SHARE: "private", INPUT_PROMOTE: "true" }),
+        /'share: private' cannot be combined with 'promote: true'/,
       );
 
-      // 2. Root restore miss persists share-with-protected to post-save state.
+      // 2. Root restore miss (case-insensitive inputs) maps wire fields and persists post-save state.
       const stateFile = path.join(tmp, "step.state");
       const miss = await runRestore({
         ...baseEnv,
         GITHUB_STATE: stateFile,
-        INPUT_SHARE: "shared",
-        "INPUT_SHARE-WITH-PROTECTED": "true",
-        "INPUT_PROTECTED-READ-PR": "exact",
+        INPUT_SHARE: "PR",
+        "INPUT_CROSS-BRANCH": "Prefix",
+        INPUT_PROMOTE: "Exact",
       });
       assert.equal(miss.hit, false);
+      assert.equal(state.lastRestoreCrossBranch, "all");
       assert.equal(state.lastRestoreProtectedReadPr, "exact");
       assert.equal(state.lastRestoreShareWithProtected, true);
 
@@ -1291,88 +1344,136 @@ test("share-with-protected and protected-read-pr validate inputs, persist post-s
         ...stateToEnv(stateFile),
       });
       assert.equal(saved.saved, true);
-      assert.equal(saved.allowProtectedRead, true);
+      assert.equal(saved.share, "pr");
+      assert.equal(saved.promote, true);
+      assert.equal(state.lastCheckShare, "shared");
       assert.equal(state.lastCheckShareWithProtected, true);
+      assert.equal(state.lastSaveShare, "shared");
       assert.equal(state.lastSaveShareWithProtected, true);
+      assert.equal(state.lastSaveHasShareWithProtectedHeader, true);
 
-      // 3. Protected restore receives matchedViaPrToProtected on both lookup-only and binary stream.
+      // Empty-string optional inputs (reusable workflows / conditional YAML) fall back to defaults cleanly.
+      const emptyOpt = await runRestore({
+        ...baseEnv,
+        INPUT_KEY: "pr-to-prot-empty-opt",
+        INPUT_SHARE: "",
+        "INPUT_CROSS-BRANCH": "   ",
+        INPUT_PROMOTE: "",
+        INPUT_COMPRESSION: "",
+        "INPUT_SAVE-ALWAYS": "",
+      });
+      assert.equal(emptyOpt.hit, false);
+      assert.equal(state.lastRestoreCrossBranch, "exact");
+      assert.equal(state.lastRestoreProtectedReadPr, "none");
+      assert.equal(state.lastRestoreShareWithProtected, false);
+
+      // cross-branch: off maps to wire cross_branch="none".
+      await runRestore({
+        ...baseEnv,
+        INPUT_KEY: "pr-to-prot-cb-off",
+        "INPUT_CROSS-BRANCH": "off",
+      });
+      assert.equal(state.lastRestoreCrossBranch, "none");
+
+      // Standalone runSave with share: private and promote: false omits X-Jog-Cache-Share-With-Protected header.
+      const privSave = await runSave({
+        ...baseEnv,
+        INPUT_KEY: "pr-to-prot-private",
+        INPUT_SHARE: "private",
+        INPUT_PROMOTE: "false",
+      });
+      assert.equal(privSave.saved, true);
+      assert.equal(privSave.share, "private");
+      assert.equal(privSave.promote, false);
+      assert.equal(state.lastCheckShare, "private");
+      assert.equal(state.lastSaveShare, "private");
+      assert.equal(state.lastSaveHasShareWithProtectedHeader, false);
+
+      // 3. Protected restore with promote: prefix maps to wire protected_read_pr=all and receives promoted flag.
       const lookup = await runRestore({
         ...baseEnv,
         "INPUT_LOOKUP-ONLY": "true",
-        "INPUT_PROTECTED-READ-PR": "exact",
+        INPUT_PROMOTE: "prefix",
       });
       assert.equal(lookup.hit, true);
-      assert.equal(lookup.matchedViaPrToProtected, true);
+      assert.equal(lookup.promoted, true);
+      assert.equal(state.lastRestoreProtectedReadPr, "all");
 
       fs.rmSync(path.join(tmp, "artifact.txt"));
       const restored = await runRestore({
         ...baseEnv,
-        "INPUT_PROTECTED-READ-PR": "exact",
+        INPUT_PROMOTE: "exact",
       });
       assert.equal(restored.hit, true);
-      assert.equal(restored.matchedViaPrToProtected, true);
+      assert.equal(restored.promoted, true);
       assert.equal(fs.readFileSync(path.join(tmp, "artifact.txt"), "utf8"), "built-in-pr");
 
-      // 4. Invalid boolean share-with-protected fails restore and persists STATE_SKIP_SAVE=true.
-      const badBoolState = path.join(tmp, "bad-bool.state");
+      // 4. Invalid promote fails restore and persists STATE_SKIP_SAVE=true.
+      const badState = path.join(tmp, "bad-promote.state");
       await assert.rejects(
-        () => runRestore({ ...baseEnv, GITHUB_STATE: badBoolState, "INPUT_SHARE-WITH-PROTECTED": "yes" }),
-        /Input 'share-with-protected' must be 'true' or 'false'/,
+        () => runRestore({ ...baseEnv, GITHUB_STATE: badState, INPUT_PROMOTE: "always" }),
+        /Invalid input 'promote'/,
       );
-      assert.equal(parseFileCommands(badBoolState).values[STATE_SKIP_SAVE], "true");
+      assert.equal(parseFileCommands(badState).values[STATE_SKIP_SAVE], "true");
 
-      // 5. Persisted STATE_SHARE_WITH_PROTECTED="false" overrides env INPUT_SHARE-WITH-PROTECTED="true".
+      // 5. Persisted STATE_PROMOTE="false" overrides env INPUT_PROMOTE="true".
       const falseState = path.join(tmp, "false.state");
       await runRestore({
         ...baseEnv,
         GITHUB_STATE: falseState,
         INPUT_KEY: "pr-to-prot-false-state",
-        "INPUT_SHARE-WITH-PROTECTED": "false",
+        INPUT_PROMOTE: "off",
       });
       const savedFalse = await runSave({
         ...baseEnv,
         INPUT_KEY: "pr-to-prot-false-state",
-        "INPUT_SHARE-WITH-PROTECTED": "true",
+        INPUT_PROMOTE: "true",
         ...stateToEnv(falseState),
       });
       assert.equal(savedFalse.saved, true);
-      assert.equal(savedFalse.allowProtectedRead, false);
+      assert.equal(savedFalse.promote, false);
       assert.equal(state.lastSaveShareWithProtected, false);
 
-      // 6. Policy clamps preserve share=shared when only protected-share is disabled, and clamp both when both are disabled.
+      // 6. Policy clamps preserve share=pr when only promote is disabled, and clamp both when both are disabled.
       state.visibilityClamp = "protected_share_disabled_by_policy";
       const clampedProt = await runSave({
         ...baseEnv,
         INPUT_KEY: "pr-to-prot-clamped-prot",
-        INPUT_SHARE: "shared",
-        "INPUT_SHARE-WITH-PROTECTED": "true",
+        INPUT_SHARE: "pr",
+        INPUT_PROMOTE: "true",
       });
       assert.equal(clampedProt.saved, true);
-      assert.equal(clampedProt.visibility, "shared");
-      assert.equal(clampedProt.allowProtectedRead, false);
+      assert.equal(clampedProt.share, "pr");
+      assert.equal(clampedProt.promote, false);
       assert.equal(clampedProt.visibilityClamp, "protected_share_disabled_by_policy");
 
       state.visibilityClamp = "cross_branch_and_protected_share_disabled_by_policy";
       const clampedBoth = await runSave({
         ...baseEnv,
         INPUT_KEY: "pr-to-prot-clamped-both",
-        INPUT_SHARE: "shared",
-        "INPUT_SHARE-WITH-PROTECTED": "true",
+        INPUT_SHARE: "pr",
+        INPUT_PROMOTE: "true",
       });
       assert.equal(clampedBoth.saved, true);
-      assert.equal(clampedBoth.visibility, "branch");
-      assert.equal(clampedBoth.allowProtectedRead, false);
+      assert.equal(clampedBoth.share, "branch");
+      assert.equal(clampedBoth.promote, false);
       assert.equal(clampedBoth.visibilityClamp, "cross_branch_and_protected_share_disabled_by_policy");
 
-      state.visibilityClamp = "tainted_by_unverified_cache";
-      const clampedTainted = await runSave({
-        ...baseEnv,
-        INPUT_KEY: "pr-to-prot-clamped-tainted",
-        INPUT_SHARE: "branch",
-        "INPUT_SHARE-WITH-PROTECTED": "true",
-      });
-      assert.equal(clampedTainted.saved, true);
-      assert.equal(clampedTainted.visibilityClamp, "tainted_by_unverified_cache");
+      for (const [key, clamp] of [
+        ["pr-to-prot-clamped-cb", "cross_branch_disabled_by_policy"],
+        ["pr-to-prot-clamped-pr-ref", "pull_request_run_not_eligible_for_merged_only"],
+        ["pr-to-prot-clamped-tainted", "tainted_by_unverified_cache"],
+      ]) {
+        state.visibilityClamp = clamp;
+        const clamped = await runSave({
+          ...baseEnv,
+          INPUT_KEY: key,
+          INPUT_SHARE: clamp === "cross_branch_disabled_by_policy" ? "pr" : "branch",
+          INPUT_PROMOTE: "true",
+        });
+        assert.equal(clamped.saved, true);
+        assert.equal(clamped.visibilityClamp, clamp);
+      }
       state.visibilityClamp = "none";
     });
   });

@@ -8,13 +8,9 @@ import {
   STATE_EXACT_HIT,
   STATE_PATHS,
   STATE_PRIMARY_KEY,
+  STATE_PROMOTE,
   STATE_SHARE,
-  STATE_SHARE_WITH_PROTECTED,
   STATE_SKIP_SAVE,
-  VALID_COMPRESSIONS,
-  VALID_CROSS_BRANCH,
-  VALID_PROTECTED_READ_PR,
-  VALID_SHARES,
   error,
   formatBytes,
   formatDuration,
@@ -24,6 +20,7 @@ import {
   getMultilineInput,
   info,
   isMainModule,
+  matchModeToWire,
   notice,
   resolveHomeDir,
   resolveJogCacheEndpoint,
@@ -31,7 +28,10 @@ import {
   saveState,
   setOutput,
   validateCacheKey,
+  validateCompressionInput,
+  validateMatchModeInput,
   validateRestoreKeys,
+  validateShareInput,
   warning,
 } from "./runtime.mjs";
 
@@ -54,11 +54,10 @@ function parseRestoreInputs(env) {
   const pathPatterns = getMultilineInput("path", { required: true }, env);
   const primaryKey = getInput("key", { required: true }, env);
   const restoreKeys = getMultilineInput("restore-keys", {}, env);
-  const share = getInput("share", { defaultValue: "branch" }, env);
-  const shareWithProtected = getBooleanInput("share-with-protected", { defaultValue: false }, env);
-  const crossBranch = getInput("cross-branch", { defaultValue: "exact" }, env);
-  const protectedReadPr = getInput("protected-read-pr", { defaultValue: "none" }, env);
-  const compression = getInput("compression", { defaultValue: "zstd" }, env);
+  const share = getInput("share", { defaultValue: "branch" }, env).toLowerCase();
+  const crossBranch = getInput("cross-branch", { defaultValue: "exact" }, env).toLowerCase();
+  const promote = getInput("promote", { defaultValue: "off" }, env).toLowerCase();
+  const compression = getInput("compression", { defaultValue: "zstd" }, env).toLowerCase();
   const lookupOnly = getBooleanInput("lookup-only", { defaultValue: false }, env);
   const failOnMiss = getBooleanInput("fail-on-cache-miss", { defaultValue: false }, env);
   // Validate `save-always` eagerly so a typo fails now instead of in the post step.
@@ -67,30 +66,21 @@ function parseRestoreInputs(env) {
   validateCacheKey(primaryKey, "key");
   validateRestoreKeys(restoreKeys);
 
-  if (!VALID_SHARES.has(share)) {
-    throw new Error(`Invalid input 'share': '${share}'. Expected one of: branch, shared, private.`);
+  validateShareInput(share);
+  validateMatchModeInput("cross-branch", crossBranch);
+  validateMatchModeInput("promote", promote);
+  if (share === "private" && promote !== "off") {
+    throw new Error(`Invalid input combination: 'share: private' cannot be combined with 'promote: ${promote}'.`);
   }
-  if (share === "private" && shareWithProtected) {
-    throw new Error("Invalid input combination: 'share: private' cannot be combined with 'share-with-protected: true'.");
-  }
-  if (!VALID_CROSS_BRANCH.has(crossBranch)) {
-    throw new Error(`Invalid input 'cross-branch': '${crossBranch}'. Expected one of: exact, all, none.`);
-  }
-  if (!VALID_PROTECTED_READ_PR.has(protectedReadPr)) {
-    throw new Error(`Invalid input 'protected-read-pr': '${protectedReadPr}'. Expected one of: none, exact, all.`);
-  }
-  if (!VALID_COMPRESSIONS.has(compression)) {
-    throw new Error(`Invalid input 'compression': '${compression}'. Expected one of: zstd, zstd-fast, none.`);
-  }
+  validateCompressionInput(compression);
 
   return {
     pathPatterns,
     primaryKey,
     restoreKeys,
     share,
-    shareWithProtected,
     crossBranch,
-    protectedReadPr,
+    promote,
     compression,
     lookupOnly,
     failOnMiss,
@@ -113,19 +103,20 @@ export async function runRestore(env = process.env, clientOptions = {}) {
     primaryKey,
     restoreKeys,
     share,
-    shareWithProtected,
     crossBranch,
-    protectedReadPr,
+    promote,
     compression,
     lookupOnly,
     failOnMiss,
   } = inputs;
 
+  const promoteEnabled = promote !== "off";
+
   const persistPostState = ({ skipSave, exactHit = false }) => {
     saveState(STATE_PRIMARY_KEY, primaryKey, env);
     saveState(STATE_PATHS, pathPatterns.join("\n"), env);
     saveState(STATE_SHARE, share, env);
-    saveState(STATE_SHARE_WITH_PROTECTED, shareWithProtected ? "true" : "false", env);
+    saveState(STATE_PROMOTE, promoteEnabled ? "true" : "false", env);
     saveState(STATE_COMPRESSION, compression, env);
     saveState(STATE_EXACT_HIT, exactHit ? "true" : "false", env);
     saveState(STATE_SKIP_SAVE, skipSave ? "true" : "false", env);
@@ -145,7 +136,7 @@ export async function runRestore(env = process.env, clientOptions = {}) {
   if (!endpoint) {
     emitOutputs({ hit: false });
     persistPostState({ skipSave: true });
-    const msg = "@usejog/cache: Jog host cache endpoint not detected (non-Jog runner); treating as cache miss.";
+    const msg = "usejog/cache: Jog host cache endpoint not detected (non-Jog runner); treating as cache miss.";
     if (failOnMiss) {
       throw new Error(msg);
     }
@@ -161,9 +152,9 @@ export async function runRestore(env = process.env, clientOptions = {}) {
       runnerName: endpoint.runnerName,
       key: primaryKey,
       restoreKeys,
-      crossBranch,
-      protectedReadPr,
-      shareWithProtected,
+      crossBranch: matchModeToWire(crossBranch),
+      protectedReadPr: matchModeToWire(promote),
+      shareWithProtected: promoteEnabled,
       lookupOnly,
       ...clientOptions,
     });
@@ -172,9 +163,9 @@ export async function runRestore(env = process.env, clientOptions = {}) {
     emitOutputs({ hit: false });
     persistPostState({ skipSave: lookupOnly || failOnMiss });
     if (failOnMiss) {
-      throw new Error(`@usejog/cache restore failed: ${err.message}`);
+      throw new Error(`usejog/cache restore failed: ${err.message}`);
     }
-    warning(`@usejog/cache restore unavailable (${err.message}); continuing without cache.`);
+    warning(`usejog/cache restore unavailable (${err.message}); continuing without cache.`);
     return { hit: false, source: "none", reason: "transport_error" };
   }
 
@@ -183,8 +174,8 @@ export async function runRestore(env = process.env, clientOptions = {}) {
     persistPostState({ skipSave: true });
     const msg =
       result.kind === "disabled"
-        ? "@usejog/cache: blob cache is not enabled for this organization; skipping."
-        : "@usejog/cache: blob cache service is not configured on this host; skipping.";
+        ? "usejog/cache: Jog Cache is not enabled for this organization; skipping."
+        : "usejog/cache: Jog Cache is not configured on this host; skipping.";
     if (failOnMiss) {
       throw new Error(msg);
     }
@@ -195,7 +186,7 @@ export async function runRestore(env = process.env, clientOptions = {}) {
   if (result.kind === "narrowed") {
     emitOutputs({ hit: false });
     persistPostState({ skipSave: true });
-    const msg = "@usejog/cache: restore refused for narrowed job.";
+    const msg = "usejog/cache: restore refused for narrowed job.";
     if (failOnMiss) {
       throw new Error(msg);
     }
@@ -207,9 +198,9 @@ export async function runRestore(env = process.env, clientOptions = {}) {
     emitOutputs({ hit: false });
     persistPostState({ skipSave: lookupOnly || failOnMiss });
     if (failOnMiss) {
-      throw new Error(`@usejog/cache restore failed (${result.code}): ${result.message}`);
+      throw new Error(`usejog/cache restore failed (${result.code}): ${result.message}`);
     }
-    warning(`@usejog/cache restore failed (${result.code}): ${result.message}; continuing without cache.`);
+    warning(`usejog/cache restore failed (${result.code}): ${result.message}; continuing without cache.`);
     return { hit: false, source: "none", reason: result.code };
   }
 
@@ -217,9 +208,7 @@ export async function runRestore(env = process.env, clientOptions = {}) {
     emitOutputs({ hit: false });
     persistPostState({ skipSave: lookupOnly || failOnMiss });
     if (result.skippedLowerTiersForProtected) {
-      info(
-        `Cache miss for key "${primaryKey}" (protected branch skipped lower-tier cross-branch entries for safety).`,
-      );
+      info(`Cache miss for key "${primaryKey}" (protected branch skipped unpromoted PR caches).`);
     } else {
       info(`Cache miss for key "${primaryKey}".`);
     }
@@ -240,9 +229,9 @@ export async function runRestore(env = process.env, clientOptions = {}) {
     persistPostState({ skipSave: true, exactHit: result.exactMatch });
     const matchKind = result.exactMatch ? "exact match" : "prefix match";
     const sharedNote = result.matchedViaPrToProtected
-      ? ", PR-to-protected"
+      ? ", promoted"
       : result.viaShared
-        ? ", shared cross-branch"
+        ? ", shared from PR"
         : "";
     info(
       `Cache found (lookup-only) for "${result.matchedKey}" (${formatBytes(result.compressedBytes)}, ${matchKind} on ${result.matchedBranch || result.matchedScope}${sharedNote}).`,
@@ -251,18 +240,18 @@ export async function runRestore(env = process.env, clientOptions = {}) {
       hit: result.exactMatch,
       matchedKey: result.matchedKey,
       matchedScope: result.matchedScope,
-      matchedViaPrToProtected: Boolean(result.matchedViaPrToProtected),
+      promoted: Boolean(result.matchedViaPrToProtected),
       source: "lookup",
     };
   }
 
   assert.equal(result.kind, "stream_hit", `unexpected restore result kind: ${result.kind}`);
 
-  const workspace = resolveWorkspace(env);
-  const homeDir = resolveHomeDir(env);
-  const extractRoot = resolveExtractRoot(pathPatterns, workspace, homeDir);
   let streamedBytes = 0;
   try {
+    const workspace = resolveWorkspace(env);
+    const homeDir = resolveHomeDir(env);
+    const extractRoot = resolveExtractRoot(pathPatterns, workspace, homeDir);
     ({ streamedBytes } = await extractArchiveStream({
       inputStream: result.stream,
       extractRoot,
@@ -273,9 +262,9 @@ export async function runRestore(env = process.env, clientOptions = {}) {
     emitOutputs({ hit: false });
     persistPostState({ skipSave: lookupOnly || failOnMiss });
     if (failOnMiss) {
-      throw new Error(`@usejog/cache restore extraction failed: ${err.message}`);
+      throw new Error(`usejog/cache restore extraction failed: ${err.message}`);
     }
-    warning(`@usejog/cache restore extraction failed (${err.message}); continuing without cache.`);
+    warning(`usejog/cache restore extraction failed (${err.message}); continuing without cache.`);
     return { hit: false, source: "none", reason: "extract_error" };
   }
 
@@ -292,9 +281,9 @@ export async function runRestore(env = process.env, clientOptions = {}) {
 
   const matchKind = result.exactMatch ? "exact match" : "prefix match";
   const sharedNote = result.matchedViaPrToProtected
-    ? ", PR-to-protected"
+    ? ", promoted"
     : result.viaShared
-      ? ", shared cross-branch"
+      ? ", shared from PR"
       : "";
   const speed = formatThroughput(bytes, elapsedMs);
   info(
@@ -305,7 +294,7 @@ export async function runRestore(env = process.env, clientOptions = {}) {
     hit: result.exactMatch,
     matchedKey: result.matchedKey,
     matchedScope: result.matchedScope,
-    matchedViaPrToProtected: Boolean(result.matchedViaPrToProtected),
+    promoted: Boolean(result.matchedViaPrToProtected),
     source: result.source,
     bytes,
   };

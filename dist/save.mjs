@@ -8,11 +8,9 @@ import {
   STATE_EXACT_HIT,
   STATE_PATHS,
   STATE_PRIMARY_KEY,
+  STATE_PROMOTE,
   STATE_SHARE,
-  STATE_SHARE_WITH_PROTECTED,
   STATE_SKIP_SAVE,
-  VALID_COMPRESSIONS,
-  VALID_SHARES,
   error,
   formatBytes,
   formatDuration,
@@ -28,58 +26,71 @@ import {
   resolveJogCacheEndpoint,
   resolveWorkspace,
   setOutput,
+  shareToWire,
   validateCacheKey,
+  validateCompressionInput,
+  validateShareInput,
   warning,
+  wireToShare,
 } from "./runtime.mjs";
 
 function explainClamp(clamp) {
   if (clamp === "untrusted_run_clamped") {
-    return "requested sharing was clamped to branch for untrusted run safety";
+    return "sharing and promotion are disabled for untrusted runs; saved to this run only";
   }
   if (clamp === "cross_branch_disabled_by_policy") {
-    return "requested share=shared was clamped to branch by repository/organization policy";
+    return "share: pr is disabled by repository/organization policy; saved as share: branch";
   }
   if (clamp === "protected_share_disabled_by_policy") {
-    return "requested share-with-protected=true was disabled by repository/organization policy";
+    return "promote is disabled by repository/organization policy; saved without promotion";
   }
   if (clamp === "cross_branch_and_protected_share_disabled_by_policy") {
-    return "requested share=shared and share-with-protected=true were clamped by repository/organization policy";
+    return "share: pr and promote are disabled by repository/organization policy; saved as share: branch";
   }
   if (clamp === "pull_request_run_not_eligible_for_merged_only") {
-    return "requested share-with-protected=true requires a branch push or merge_group run under merged_only policy (use push/merge_group or org policy internal)";
+    return "promote requires a branch push or merge_group run under merged_only policy (trigger on push/merge_group or set org policy to internal)";
   }
   if (clamp === "tainted_by_unverified_cache") {
-    return "requested share-with-protected=true was clamped under merged_only policy because this job restored an unverified non-protected cache";
+    return "promote was skipped under merged_only policy because this job restored an unverified cache earlier";
   }
   return "";
+}
+
+function parseSavePromote(env) {
+  const statePromote = getState(STATE_PROMOTE, env);
+  if (statePromote) {
+    return statePromote === "true";
+  }
+  const raw = getInput("promote", { defaultValue: "false" }, env).toLowerCase();
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  throw new Error(`Invalid input 'promote': '${raw}'. On usejog/cache/save, expected 'true' or 'false'.`);
 }
 
 function handleNonOkSaveResult(stage, result, env) {
   if (result.kind === "ok") return null;
   setOutput("cache-saved", "false", env);
   if (result.kind === "disabled") {
-    info("@usejog/cache: blob cache is not enabled for this organization; skipping save.");
+    info("usejog/cache: Jog Cache is not enabled for this organization; skipping save.");
     return { saved: false, reason: "disabled" };
   }
   if (result.kind === "not_configured") {
-    info("@usejog/cache: blob cache service is not configured on this host; skipping save.");
+    info("usejog/cache: Jog Cache is not configured on this host; skipping save.");
     return { saved: false, reason: "not_configured" };
   }
   if (result.kind === "narrowed") {
-    info("@usejog/cache: skipping cache save because this job is narrowed (read-only).");
+    info("usejog/cache: skipping cache save because this job is narrowed (read-only).");
     return { saved: false, reason: "narrowed" };
   }
   const suffix = stage === "check" ? "skipping save." : "continuing.";
   const label = stage === "check" ? "save pre-check" : "save";
-  warning(`@usejog/cache ${label} failed (${result.code}): ${result.message}; ${suffix}`);
+  warning(`usejog/cache ${label} failed (${result.code}): ${result.message}; ${suffix}`);
   return { saved: false, reason: result.code };
 }
 
 export async function runSave(env = process.env, clientOptions = {}) {
-  // When running as the post-step of `@usejog/cache`, restore.mjs saved state.
-  // When invoked standalone via `@usejog/cache/save`, read inputs directly.
-  // The runner evaluates action input defaults again at post time. Its
-  // post-if expression has workflow inputs, so check this step's input here.
+  // When running as the post-step of `usejog/cache`, restore.mjs saved state.
+  // When invoked standalone via `usejog/cache/save`, read inputs directly.
   if (getState(STATE_SKIP_SAVE, env) === "true") {
     setOutput("cache-saved", "false", env);
     info("Skipping cache save.");
@@ -107,30 +118,26 @@ export async function runSave(env = process.env, clientOptions = {}) {
   const pathPatterns = statePaths
     ? statePaths.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
     : getMultilineInput("path", { required: true }, env);
-  const share = getState(STATE_SHARE, env) || getInput("share", { defaultValue: "branch" }, env);
-  const stateShareWithProtected = getState(STATE_SHARE_WITH_PROTECTED, env);
-  const shareWithProtected = stateShareWithProtected
-    ? stateShareWithProtected === "true"
-    : getBooleanInput("share-with-protected", { defaultValue: false }, env);
-  const compression =
-    getState(STATE_COMPRESSION, env) || getInput("compression", { defaultValue: "zstd" }, env);
+  const share = (getState(STATE_SHARE, env) || getInput("share", { defaultValue: "branch" }, env)).toLowerCase();
+  const promote = parseSavePromote(env);
+  const compression = (
+    getState(STATE_COMPRESSION, env) || getInput("compression", { defaultValue: "zstd" }, env)
+  ).toLowerCase();
 
-  if (!VALID_SHARES.has(share)) {
-    throw new Error(`Invalid input 'share': '${share}'. Expected one of: branch, shared, private.`);
+  validateShareInput(share);
+  if (share === "private" && promote) {
+    throw new Error("Invalid input combination: 'share: private' cannot be combined with 'promote: true'.");
   }
-  if (share === "private" && shareWithProtected) {
-    throw new Error("Invalid input combination: 'share: private' cannot be combined with 'share-with-protected: true'.");
-  }
-  if (!VALID_COMPRESSIONS.has(compression)) {
-    throw new Error(`Invalid input 'compression': '${compression}'. Expected one of: zstd, zstd-fast, none.`);
-  }
+  validateCompressionInput(compression);
 
   const endpoint = resolveJogCacheEndpoint(env);
   if (!endpoint) {
     setOutput("cache-saved", "false", env);
-    info("@usejog/cache: Jog host cache endpoint not detected (non-Jog runner); skipping save.");
+    info("usejog/cache: Jog host cache endpoint not detected (non-Jog runner); skipping save.");
     return { saved: false, reason: "no_endpoint" };
   }
+
+  const wireShare = shareToWire(share);
 
   // 1. Fast pre-tar duplicate & quota check so parallel matrix jobs don't waste CPU tarring.
   let check;
@@ -139,14 +146,14 @@ export async function runSave(env = process.env, clientOptions = {}) {
       origin: endpoint.origin,
       runnerName: endpoint.runnerName,
       key: primaryKey,
-      share,
-      shareWithProtected,
+      share: wireShare,
+      shareWithProtected: promote,
       ...clientOptions,
     });
   } catch (err) {
     if (err instanceof assert.AssertionError) throw err;
     setOutput("cache-saved", "false", env);
-    warning(`@usejog/cache save pre-check unavailable (${err.message}); skipping save.`);
+    warning(`usejog/cache save pre-check unavailable (${err.message}); skipping save.`);
     return { saved: false, reason: "transport_error" };
   }
 
@@ -173,7 +180,7 @@ export async function runSave(env = process.env, clientOptions = {}) {
   } catch (err) {
     if (err instanceof assert.AssertionError) throw err;
     setOutput("cache-saved", "false", env);
-    warning(`@usejog/cache path resolution failed (${err.message}); skipping save.`);
+    warning(`usejog/cache path resolution failed (${err.message}); skipping save.`);
     return { saved: false, reason: "path_error" };
   }
 
@@ -197,8 +204,8 @@ export async function runSave(env = process.env, clientOptions = {}) {
       origin: endpoint.origin,
       runnerName: endpoint.runnerName,
       key: primaryKey,
-      share,
-      shareWithProtected,
+      share: wireShare,
+      shareWithProtected: promote,
       compression: archive.compression,
       uncompressedBytes,
       archiveStream: archive.stream,
@@ -215,7 +222,7 @@ export async function runSave(env = process.env, clientOptions = {}) {
     if (err instanceof assert.AssertionError) throw err;
     archive?.abort();
     setOutput("cache-saved", "false", env);
-    warning(`@usejog/cache save failed (${err.message}); continuing.`);
+    warning(`usejog/cache save failed (${err.message}); continuing.`);
     return { saved: false, reason: "upload_error" };
   }
 
@@ -247,16 +254,17 @@ export async function runSave(env = process.env, clientOptions = {}) {
   }
   if (body.status !== "committed") {
     setOutput("cache-saved", "false", env);
-    warning(`@usejog/cache save returned unexpected status '${body.status || "unknown"}'.`);
+    warning(`usejog/cache save returned unexpected status '${body.status || "unknown"}'.`);
     return { saved: false, reason: "unexpected_status" };
   }
 
   const elapsedMs = Math.max(1, Date.now() - startedAt);
   const compressedBytes = Number(body.compressed_bytes || 0);
   const speed = formatThroughput(compressedBytes, elapsedMs);
+  const effectiveShare = wireToShare(body.visibility || wireShare);
   const clampReason = explainClamp(body.visibility_clamp);
   const clampNote = clampReason ? ` (${clampReason})` : "";
-  const protectedNote = body.allow_protected_read ? ", protected-read: enabled" : "";
+  const promoteNote = body.allow_protected_read ? ", promote: enabled" : "";
   const quotaNote = body.repo_max_bytes
     ? `, repo quota: ${formatBytes(body.repo_bytes)} / ${formatBytes(body.repo_max_bytes)}`
     : "";
@@ -264,18 +272,18 @@ export async function runSave(env = process.env, clientOptions = {}) {
 
   setOutput("cache-saved", "true", env);
   if (clampReason) {
-    notice(`@usejog/cache: ${clampReason}`);
+    notice(`usejog/cache: ${clampReason}`);
   }
   info(
-    `Saved cache "${primaryKey}" (${formatBytes(compressedBytes)} compressed / ${formatBytes(uncompressedBytes)} raw, ${archive.compression}) in ${formatDuration(elapsedMs)}${speed ? ` (${speed})` : ""} [visibility: ${body.visibility || share}${protectedNote}${quotaNote}${evictNote}]${clampNote}.`,
+    `Saved cache "${primaryKey}" (${formatBytes(compressedBytes)} compressed / ${formatBytes(uncompressedBytes)} raw, ${archive.compression}) in ${formatDuration(elapsedMs)}${speed ? ` (${speed})` : ""} [share: ${effectiveShare}${promoteNote}${quotaNote}${evictNote}]${clampNote}.`,
   );
 
   return {
     saved: true,
     compressedBytes,
     uncompressedBytes,
-    visibility: body.visibility || share,
-    allowProtectedRead: Boolean(body.allow_protected_read),
+    share: effectiveShare,
+    promote: Boolean(body.allow_protected_read),
     visibilityClamp: body.visibility_clamp || "none",
   };
 }
