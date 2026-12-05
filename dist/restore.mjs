@@ -9,9 +9,11 @@ import {
   STATE_PATHS,
   STATE_PRIMARY_KEY,
   STATE_SHARE,
+  STATE_SHARE_WITH_PROTECTED,
   STATE_SKIP_SAVE,
   VALID_COMPRESSIONS,
   VALID_CROSS_BRANCH,
+  VALID_PROTECTED_READ_PR,
   VALID_SHARES,
   error,
   formatBytes,
@@ -53,7 +55,9 @@ function parseRestoreInputs(env) {
   const primaryKey = getInput("key", { required: true }, env);
   const restoreKeys = getMultilineInput("restore-keys", {}, env);
   const share = getInput("share", { defaultValue: "branch" }, env);
+  const shareWithProtected = getBooleanInput("share-with-protected", { defaultValue: false }, env);
   const crossBranch = getInput("cross-branch", { defaultValue: "exact" }, env);
+  const protectedReadPr = getInput("protected-read-pr", { defaultValue: "none" }, env);
   const compression = getInput("compression", { defaultValue: "zstd" }, env);
   const lookupOnly = getBooleanInput("lookup-only", { defaultValue: false }, env);
   const failOnMiss = getBooleanInput("fail-on-cache-miss", { defaultValue: false }, env);
@@ -66,14 +70,31 @@ function parseRestoreInputs(env) {
   if (!VALID_SHARES.has(share)) {
     throw new Error(`Invalid input 'share': '${share}'. Expected one of: branch, shared, private.`);
   }
+  if (share === "private" && shareWithProtected) {
+    throw new Error("Invalid input combination: 'share: private' cannot be combined with 'share-with-protected: true'.");
+  }
   if (!VALID_CROSS_BRANCH.has(crossBranch)) {
     throw new Error(`Invalid input 'cross-branch': '${crossBranch}'. Expected one of: exact, all, none.`);
+  }
+  if (!VALID_PROTECTED_READ_PR.has(protectedReadPr)) {
+    throw new Error(`Invalid input 'protected-read-pr': '${protectedReadPr}'. Expected one of: none, exact, all.`);
   }
   if (!VALID_COMPRESSIONS.has(compression)) {
     throw new Error(`Invalid input 'compression': '${compression}'. Expected one of: zstd, zstd-fast, none.`);
   }
 
-  return { pathPatterns, primaryKey, restoreKeys, share, crossBranch, compression, lookupOnly, failOnMiss };
+  return {
+    pathPatterns,
+    primaryKey,
+    restoreKeys,
+    share,
+    shareWithProtected,
+    crossBranch,
+    protectedReadPr,
+    compression,
+    lookupOnly,
+    failOnMiss,
+  };
 }
 
 export async function runRestore(env = process.env, clientOptions = {}) {
@@ -87,12 +108,24 @@ export async function runRestore(env = process.env, clientOptions = {}) {
     throw err;
   }
 
-  const { pathPatterns, primaryKey, restoreKeys, share, crossBranch, compression, lookupOnly, failOnMiss } = inputs;
+  const {
+    pathPatterns,
+    primaryKey,
+    restoreKeys,
+    share,
+    shareWithProtected,
+    crossBranch,
+    protectedReadPr,
+    compression,
+    lookupOnly,
+    failOnMiss,
+  } = inputs;
 
   const persistPostState = ({ skipSave, exactHit = false }) => {
     saveState(STATE_PRIMARY_KEY, primaryKey, env);
     saveState(STATE_PATHS, pathPatterns.join("\n"), env);
     saveState(STATE_SHARE, share, env);
+    saveState(STATE_SHARE_WITH_PROTECTED, shareWithProtected ? "true" : "false", env);
     saveState(STATE_COMPRESSION, compression, env);
     saveState(STATE_EXACT_HIT, exactHit ? "true" : "false", env);
     saveState(STATE_SKIP_SAVE, skipSave ? "true" : "false", env);
@@ -129,6 +162,8 @@ export async function runRestore(env = process.env, clientOptions = {}) {
       key: primaryKey,
       restoreKeys,
       crossBranch,
+      protectedReadPr,
+      shareWithProtected,
       lookupOnly,
       ...clientOptions,
     });
@@ -204,7 +239,11 @@ export async function runRestore(env = process.env, clientOptions = {}) {
     });
     persistPostState({ skipSave: true, exactHit: result.exactMatch });
     const matchKind = result.exactMatch ? "exact match" : "prefix match";
-    const sharedNote = result.viaShared ? ", shared cross-branch" : "";
+    const sharedNote = result.matchedViaPrToProtected
+      ? ", PR-to-protected"
+      : result.viaShared
+        ? ", shared cross-branch"
+        : "";
     info(
       `Cache found (lookup-only) for "${result.matchedKey}" (${formatBytes(result.compressedBytes)}, ${matchKind} on ${result.matchedBranch || result.matchedScope}${sharedNote}).`,
     );
@@ -212,6 +251,7 @@ export async function runRestore(env = process.env, clientOptions = {}) {
       hit: result.exactMatch,
       matchedKey: result.matchedKey,
       matchedScope: result.matchedScope,
+      matchedViaPrToProtected: Boolean(result.matchedViaPrToProtected),
       source: "lookup",
     };
   }
@@ -251,7 +291,11 @@ export async function runRestore(env = process.env, clientOptions = {}) {
   persistPostState({ skipSave: lookupOnly, exactHit: result.exactMatch });
 
   const matchKind = result.exactMatch ? "exact match" : "prefix match";
-  const sharedNote = result.viaShared ? ", shared cross-branch" : "";
+  const sharedNote = result.matchedViaPrToProtected
+    ? ", PR-to-protected"
+    : result.viaShared
+      ? ", shared cross-branch"
+      : "";
   const speed = formatThroughput(bytes, elapsedMs);
   info(
     `Restored cache "${result.matchedKey}" from ${describeSource(result.source)} (${formatBytes(bytes)}, ${matchKind} on ${result.matchedBranch || result.matchedScope}${sharedNote}) in ${formatDuration(elapsedMs)}${speed ? ` (${speed})` : ""}.`,
@@ -261,6 +305,7 @@ export async function runRestore(env = process.env, clientOptions = {}) {
     hit: result.exactMatch,
     matchedKey: result.matchedKey,
     matchedScope: result.matchedScope,
+    matchedViaPrToProtected: Boolean(result.matchedViaPrToProtected),
     source: result.source,
     bytes,
   };

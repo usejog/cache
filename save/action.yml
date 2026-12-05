@@ -12,9 +12,13 @@ inputs:
     description: "An explicit key for saving the cache (up to 512 UTF-8 bytes; no commas or control characters)."
     required: true
   share:
-    description: "Who may read the saved entry: branch (default), shared (cross-branch opt-in), or private (exact scope only)."
+    description: "Who may read the saved entry: branch (default), shared (PR-to-PR / cross-branch opt-in), or private (exact scope only)."
     required: false
     default: "branch"
+  share-with-protected:
+    description: "Mark entries saved from a same-repo PR, branch push, or merge queue as eligible for main / protected branches (requires org/repo PR-to-protected policy; cannot combine with share: private)."
+    required: false
+    default: "false"
   compression:
     description: "Archive compression algorithm: zstd (default), zstd-fast, or none."
     required: false

@@ -96,6 +96,10 @@ async function withMockHostCache(fn) {
     restoreCalls: 0,
     source: "host",
     visibilityClamp: "none",
+    lastCheckShareWithProtected: false,
+    lastSaveShareWithProtected: false,
+    lastRestoreProtectedReadPr: "none",
+    lastRestoreShareWithProtected: false,
   };
 
   const server = http.createServer(async (req, res) => {
@@ -137,6 +141,7 @@ async function withMockHostCache(fn) {
       const chunks = [];
       for await (const c of req) chunks.push(c);
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      state.lastCheckShareWithProtected = Boolean(body.share_with_protected);
       res.writeHead(200, { "Content-Type": "application/json" });
       if (state.saveStatusOverride === "in_progress_check") {
         res.end(JSON.stringify({ status: "in_progress", lease_expires_at_secs: 9999999999 }));
@@ -180,6 +185,8 @@ async function withMockHostCache(fn) {
         key = decodeURIComponent(key);
       }
       const share = String(req.headers["x-jog-cache-share"] || "branch");
+      const shareWithProtected = String(req.headers["x-jog-cache-share-with-protected"] || "").toLowerCase() === "true";
+      state.lastSaveShareWithProtected = shareWithProtected;
       const compression = String(req.headers["x-jog-cache-compression"] || "none");
       const chunks = [];
       for await (const c of req) chunks.push(c);
@@ -202,6 +209,7 @@ async function withMockHostCache(fn) {
         scope: "refs/heads/feature-x",
         branch: "feature-x",
         viaShared: share === "shared",
+        allowProtectedRead: shareWithProtected,
       });
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
@@ -215,7 +223,13 @@ async function withMockHostCache(fn) {
           repo_max_bytes: 10 * 1024 * 1024,
           org_bytes: data.length,
           org_max_bytes: 50 * 1024 * 1024,
-          visibility: state.visibilityClamp === "none" ? share : "branch",
+          visibility:
+            state.visibilityClamp === "none" || state.visibilityClamp === "protected_share_disabled_by_policy"
+              ? share
+              : "branch",
+          allow_protected_read:
+            (state.visibilityClamp === "none" || state.visibilityClamp === "cross_branch_disabled_by_policy") &&
+            shareWithProtected,
           visibility_clamp: state.visibilityClamp,
         }),
       );
@@ -248,6 +262,8 @@ async function withMockHostCache(fn) {
       const chunks = [];
       for await (const c of req) chunks.push(c);
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      state.lastRestoreProtectedReadPr = body.protected_read_pr || "none";
+      state.lastRestoreShareWithProtected = Boolean(body.share_with_protected);
 
       let matchedKey = null;
       let isExact = false;
@@ -289,6 +305,7 @@ async function withMockHostCache(fn) {
             matched_branch: item.branch,
             is_exact: isExact,
             matched_via_shared: item.viaShared,
+            matched_via_pr_to_protected: Boolean(item.allowProtectedRead && body.protected_read_pr && body.protected_read_pr !== "none"),
             compression: item.compression,
             compressed_bytes: item.data.length,
             source: "lookup",
@@ -307,6 +324,7 @@ async function withMockHostCache(fn) {
         "X-Jog-Cache-Branch": item.branch,
         "X-Jog-Cache-Exact": String(isExact),
         "X-Jog-Cache-Shared": String(item.viaShared),
+        "X-Jog-Cache-Pr-To-Protected": String(Boolean(item.allowProtectedRead && body.protected_read_pr && body.protected_read_pr !== "none")),
         "X-Jog-Cache-Compression": item.compression,
         "X-Jog-Cache-Source": state.source,
       };
@@ -1225,5 +1243,137 @@ test("hasZstd() === false falls back to none for archive creation and rejects zs
       encoding: "utf8",
     });
     assert.equal(child.status, 0, `no-zstd child failed: ${child.stderr}`);
+  });
+});
+
+test("share-with-protected and protected-read-pr validate inputs, persist post-state, and round-trip headers", async () => {
+  await withTempDir("jog-pr-protected-", async (tmp) => {
+    await withMockHostCache(async ({ origin, state }) => {
+      fs.writeFileSync(path.join(tmp, "artifact.txt"), "built-in-pr");
+      const baseEnv = {
+        GITHUB_WORKSPACE: tmp,
+        GITHUB_OUTPUT: path.join(tmp, "out.txt"),
+        JOG_CACHE_URL: origin,
+        RUNNER_NAME: "jog-test-runner",
+        INPUT_PATH: "artifact.txt",
+        INPUT_KEY: "pr-to-prot-k1",
+      };
+
+      // 1. Validation rejects invalid protected-read-pr and private + share-with-protected.
+      await assert.rejects(
+        () => runRestore({ ...baseEnv, "INPUT_PROTECTED-READ-PR": "always" }),
+        /Invalid input 'protected-read-pr'/,
+      );
+      await assert.rejects(
+        () => runRestore({ ...baseEnv, INPUT_SHARE: "private", "INPUT_SHARE-WITH-PROTECTED": "true" }),
+        /'share: private' cannot be combined with 'share-with-protected: true'/,
+      );
+      await assert.rejects(
+        () => runSave({ ...baseEnv, INPUT_SHARE: "private", "INPUT_SHARE-WITH-PROTECTED": "true" }),
+        /'share: private' cannot be combined with 'share-with-protected: true'/,
+      );
+
+      // 2. Root restore miss persists share-with-protected to post-save state.
+      const stateFile = path.join(tmp, "step.state");
+      const miss = await runRestore({
+        ...baseEnv,
+        GITHUB_STATE: stateFile,
+        INPUT_SHARE: "shared",
+        "INPUT_SHARE-WITH-PROTECTED": "true",
+        "INPUT_PROTECTED-READ-PR": "exact",
+      });
+      assert.equal(miss.hit, false);
+      assert.equal(state.lastRestoreProtectedReadPr, "exact");
+      assert.equal(state.lastRestoreShareWithProtected, true);
+
+      const saved = await runSave({
+        ...baseEnv,
+        ...stateToEnv(stateFile),
+      });
+      assert.equal(saved.saved, true);
+      assert.equal(saved.allowProtectedRead, true);
+      assert.equal(state.lastCheckShareWithProtected, true);
+      assert.equal(state.lastSaveShareWithProtected, true);
+
+      // 3. Protected restore receives matchedViaPrToProtected on both lookup-only and binary stream.
+      const lookup = await runRestore({
+        ...baseEnv,
+        "INPUT_LOOKUP-ONLY": "true",
+        "INPUT_PROTECTED-READ-PR": "exact",
+      });
+      assert.equal(lookup.hit, true);
+      assert.equal(lookup.matchedViaPrToProtected, true);
+
+      fs.rmSync(path.join(tmp, "artifact.txt"));
+      const restored = await runRestore({
+        ...baseEnv,
+        "INPUT_PROTECTED-READ-PR": "exact",
+      });
+      assert.equal(restored.hit, true);
+      assert.equal(restored.matchedViaPrToProtected, true);
+      assert.equal(fs.readFileSync(path.join(tmp, "artifact.txt"), "utf8"), "built-in-pr");
+
+      // 4. Invalid boolean share-with-protected fails restore and persists STATE_SKIP_SAVE=true.
+      const badBoolState = path.join(tmp, "bad-bool.state");
+      await assert.rejects(
+        () => runRestore({ ...baseEnv, GITHUB_STATE: badBoolState, "INPUT_SHARE-WITH-PROTECTED": "yes" }),
+        /Input 'share-with-protected' must be 'true' or 'false'/,
+      );
+      assert.equal(parseFileCommands(badBoolState).values[STATE_SKIP_SAVE], "true");
+
+      // 5. Persisted STATE_SHARE_WITH_PROTECTED="false" overrides env INPUT_SHARE-WITH-PROTECTED="true".
+      const falseState = path.join(tmp, "false.state");
+      await runRestore({
+        ...baseEnv,
+        GITHUB_STATE: falseState,
+        INPUT_KEY: "pr-to-prot-false-state",
+        "INPUT_SHARE-WITH-PROTECTED": "false",
+      });
+      const savedFalse = await runSave({
+        ...baseEnv,
+        INPUT_KEY: "pr-to-prot-false-state",
+        "INPUT_SHARE-WITH-PROTECTED": "true",
+        ...stateToEnv(falseState),
+      });
+      assert.equal(savedFalse.saved, true);
+      assert.equal(savedFalse.allowProtectedRead, false);
+      assert.equal(state.lastSaveShareWithProtected, false);
+
+      // 6. Policy clamps preserve share=shared when only protected-share is disabled, and clamp both when both are disabled.
+      state.visibilityClamp = "protected_share_disabled_by_policy";
+      const clampedProt = await runSave({
+        ...baseEnv,
+        INPUT_KEY: "pr-to-prot-clamped-prot",
+        INPUT_SHARE: "shared",
+        "INPUT_SHARE-WITH-PROTECTED": "true",
+      });
+      assert.equal(clampedProt.saved, true);
+      assert.equal(clampedProt.visibility, "shared");
+      assert.equal(clampedProt.allowProtectedRead, false);
+      assert.equal(clampedProt.visibilityClamp, "protected_share_disabled_by_policy");
+
+      state.visibilityClamp = "cross_branch_and_protected_share_disabled_by_policy";
+      const clampedBoth = await runSave({
+        ...baseEnv,
+        INPUT_KEY: "pr-to-prot-clamped-both",
+        INPUT_SHARE: "shared",
+        "INPUT_SHARE-WITH-PROTECTED": "true",
+      });
+      assert.equal(clampedBoth.saved, true);
+      assert.equal(clampedBoth.visibility, "branch");
+      assert.equal(clampedBoth.allowProtectedRead, false);
+      assert.equal(clampedBoth.visibilityClamp, "cross_branch_and_protected_share_disabled_by_policy");
+
+      state.visibilityClamp = "tainted_by_unverified_cache";
+      const clampedTainted = await runSave({
+        ...baseEnv,
+        INPUT_KEY: "pr-to-prot-clamped-tainted",
+        INPUT_SHARE: "branch",
+        "INPUT_SHARE-WITH-PROTECTED": "true",
+      });
+      assert.equal(clampedTainted.saved, true);
+      assert.equal(clampedTainted.visibilityClamp, "tainted_by_unverified_cache");
+      state.visibilityClamp = "none";
+    });
   });
 });

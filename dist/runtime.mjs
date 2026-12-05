@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 
 export const VALID_SHARES = new Set(["branch", "shared", "private"]);
 export const VALID_CROSS_BRANCH = new Set(["exact", "all", "none"]);
+export const VALID_PROTECTED_READ_PR = new Set(["none", "exact", "all"]);
 export const VALID_COMPRESSIONS = new Set(["zstd", "zstd-fast", "none"]);
 
 // Jog cache protocol key and restore-key limits.
@@ -20,6 +21,7 @@ export const STATE_EXACT_HIT = "JOG_CACHE_EXACT_HIT";
 export const STATE_SKIP_SAVE = "JOG_CACHE_SKIP_SAVE";
 export const STATE_PATHS = "JOG_CACHE_PATHS";
 export const STATE_SHARE = "JOG_CACHE_SHARE";
+export const STATE_SHARE_WITH_PROTECTED = "JOG_CACHE_SHARE_WITH_PROTECTED";
 export const STATE_COMPRESSION = "JOG_CACHE_COMPRESSION";
 
 export function getInput(name, { required = false, defaultValue = "" } = {}, env = process.env) {

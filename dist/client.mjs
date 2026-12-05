@@ -121,6 +121,8 @@ function requestRestoreOnce({
   key,
   restoreKeys,
   crossBranch,
+  protectedReadPr = "none",
+  shareWithProtected = false,
   lookupOnly,
   metadataTimeoutMs,
   streamIdleTimeoutMs,
@@ -131,6 +133,8 @@ function requestRestoreOnce({
       key,
       restore_keys: restoreKeys,
       cross_branch: crossBranch,
+      protected_read_pr: protectedReadPr,
+      share_with_protected: Boolean(shareWithProtected),
       lookup_only: Boolean(lookupOnly),
     }),
     "utf8",
@@ -188,6 +192,7 @@ function requestRestoreOnce({
               matchedBranch: body.matched_branch || "",
               exactMatch: Boolean(body.is_exact),
               viaShared: Boolean(body.matched_via_shared),
+              matchedViaPrToProtected: Boolean(body.matched_via_pr_to_protected),
               compression: body.compression || "zstd",
               compressedBytes: Number(body.compressed_bytes || 0),
               source: body.source || "lookup",
@@ -231,6 +236,7 @@ function requestRestoreOnce({
             matchedBranch: String(res.headers["x-jog-cache-branch"] || ""),
             exactMatch: res.headers["x-jog-cache-exact"] === "true",
             viaShared: res.headers["x-jog-cache-shared"] === "true",
+            matchedViaPrToProtected: res.headers["x-jog-cache-pr-to-protected"] === "true",
             compression: String(res.headers["x-jog-cache-compression"] || "zstd"),
             compressedBytes: Number(res.headers["content-length"] || 0),
             source: String(res.headers["x-jog-cache-source"] || "r2"),
@@ -268,6 +274,8 @@ export function requestRestore({
   key,
   restoreKeys,
   crossBranch,
+  protectedReadPr = "none",
+  shareWithProtected = false,
   lookupOnly,
   metadataTimeoutMs = DEFAULT_METADATA_TIMEOUT_MS,
   streamIdleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS,
@@ -287,6 +295,8 @@ export function requestRestore({
         key,
         restoreKeys,
         crossBranch,
+        protectedReadPr,
+        shareWithProtected,
         lookupOnly,
         metadataTimeoutMs,
         streamIdleTimeoutMs,
@@ -295,9 +305,12 @@ export function requestRestore({
   );
 }
 
-function requestSaveCheckOnce({ origin, runnerName, key, share, timeoutMs }) {
+function requestSaveCheckOnce({ origin, runnerName, key, share, shareWithProtected = false, timeoutMs }) {
   const url = new URL("/jog-cache/v1/save/check", origin);
-  const payload = Buffer.from(JSON.stringify({ key, share }), "utf8");
+  const payload = Buffer.from(
+    JSON.stringify({ key, share, share_with_protected: Boolean(shareWithProtected) }),
+    "utf8",
+  );
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -356,6 +369,7 @@ export function requestSaveCheck({
   runnerName,
   key,
   share,
+  shareWithProtected = false,
   timeoutMs = DEFAULT_METADATA_TIMEOUT_MS,
   maxAttempts = DEFAULT_MAX_ATTEMPTS,
   retryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
@@ -365,7 +379,7 @@ export function requestSaveCheck({
   assert.ok(typeof key === "string" && key.length > 0, "key is required");
   assert.ok(Number.isFinite(timeoutMs) && timeoutMs > 0, "timeoutMs must be positive");
   return withBoundedRetry(
-    () => requestSaveCheckOnce({ origin, runnerName, key, share, timeoutMs }),
+    () => requestSaveCheckOnce({ origin, runnerName, key, share, shareWithProtected, timeoutMs }),
     { maxAttempts, retryDelaysMs },
   );
 }
@@ -378,6 +392,7 @@ export function requestSaveStream({
   runnerName,
   key,
   share,
+  shareWithProtected = false,
   compression,
   uncompressedBytes,
   archiveStream,
@@ -420,6 +435,7 @@ export function requestSaveStream({
           "X-Jog-Cache-Key": encodeURIComponent(key),
           "X-Jog-Cache-Key-Encoding": "percent",
           "X-Jog-Cache-Share": share,
+          ...(shareWithProtected ? { "X-Jog-Cache-Share-With-Protected": "true" } : {}),
           "X-Jog-Cache-Compression": compression,
           "X-Jog-Cache-Uncompressed-Bytes": String(safeUncompressed),
         },

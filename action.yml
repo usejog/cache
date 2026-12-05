@@ -20,9 +20,17 @@ inputs:
     required: false
     default: "branch"
   cross-branch:
-    description: "Whether restore consults other branches' shared entries: exact (default), all (exact + restore-keys), or none."
+    description: "Whether restore consults other internal PRs' and branches' shared entries: exact (default), all (exact + restore-keys), or none."
     required: false
     default: "exact"
+  share-with-protected:
+    description: "Mark entries saved from a same-repo PR, branch push, or merge queue as eligible for main / protected branches (requires org/repo PR-to-protected policy; cannot combine with share: private)."
+    required: false
+    default: "false"
+  protected-read-pr:
+    description: "Whether a protected branch (main, configured protected patterns) may restore eligible share-with-protected PR entries: none (default), exact, or all."
+    required: false
+    default: "none"
   compression:
     description: "Archive compression algorithm: zstd (default), zstd-fast, or none."
     required: false
