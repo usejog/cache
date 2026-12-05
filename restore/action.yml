@@ -16,9 +16,17 @@ inputs:
     required: false
     default: ""
   cross-branch:
-    description: "Whether restore consults other branches' shared entries: exact (default), all (exact + restore-keys), or none."
+    description: "Whether restore consults other internal PRs' and branches' shared entries: exact (default), all (exact + restore-keys), or none."
     required: false
     default: "exact"
+  share-with-protected:
+    description: "Set to true when pairing this restore with a share-with-protected: true save under merged_only policy so restore skips unverified PR/earlier-commit caches."
+    required: false
+    default: "false"
+  protected-read-pr:
+    description: "Whether a protected branch (main, configured protected patterns) may restore eligible share-with-protected PR entries: none (default), exact, or all."
+    required: false
+    default: "none"
   lookup-only:
     description: "Check if a cache entry exists without downloading it."
     required: false

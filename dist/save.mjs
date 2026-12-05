@@ -9,6 +9,7 @@ import {
   STATE_PATHS,
   STATE_PRIMARY_KEY,
   STATE_SHARE,
+  STATE_SHARE_WITH_PROTECTED,
   STATE_SKIP_SAVE,
   VALID_COMPRESSIONS,
   VALID_SHARES,
@@ -33,10 +34,22 @@ import {
 
 function explainClamp(clamp) {
   if (clamp === "untrusted_run_clamped") {
-    return "requested share=shared was clamped to branch for untrusted run safety";
+    return "requested sharing was clamped to branch for untrusted run safety";
   }
   if (clamp === "cross_branch_disabled_by_policy") {
     return "requested share=shared was clamped to branch by repository/organization policy";
+  }
+  if (clamp === "protected_share_disabled_by_policy") {
+    return "requested share-with-protected=true was disabled by repository/organization policy";
+  }
+  if (clamp === "cross_branch_and_protected_share_disabled_by_policy") {
+    return "requested share=shared and share-with-protected=true were clamped by repository/organization policy";
+  }
+  if (clamp === "pull_request_run_not_eligible_for_merged_only") {
+    return "requested share-with-protected=true requires a branch push or merge_group run under merged_only policy (use push/merge_group or org policy internal)";
+  }
+  if (clamp === "tainted_by_unverified_cache") {
+    return "requested share-with-protected=true was clamped under merged_only policy because this job restored an unverified non-protected cache";
   }
   return "";
 }
@@ -95,11 +108,18 @@ export async function runSave(env = process.env, clientOptions = {}) {
     ? statePaths.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
     : getMultilineInput("path", { required: true }, env);
   const share = getState(STATE_SHARE, env) || getInput("share", { defaultValue: "branch" }, env);
+  const stateShareWithProtected = getState(STATE_SHARE_WITH_PROTECTED, env);
+  const shareWithProtected = stateShareWithProtected
+    ? stateShareWithProtected === "true"
+    : getBooleanInput("share-with-protected", { defaultValue: false }, env);
   const compression =
     getState(STATE_COMPRESSION, env) || getInput("compression", { defaultValue: "zstd" }, env);
 
   if (!VALID_SHARES.has(share)) {
     throw new Error(`Invalid input 'share': '${share}'. Expected one of: branch, shared, private.`);
+  }
+  if (share === "private" && shareWithProtected) {
+    throw new Error("Invalid input combination: 'share: private' cannot be combined with 'share-with-protected: true'.");
   }
   if (!VALID_COMPRESSIONS.has(compression)) {
     throw new Error(`Invalid input 'compression': '${compression}'. Expected one of: zstd, zstd-fast, none.`);
@@ -120,6 +140,7 @@ export async function runSave(env = process.env, clientOptions = {}) {
       runnerName: endpoint.runnerName,
       key: primaryKey,
       share,
+      shareWithProtected,
       ...clientOptions,
     });
   } catch (err) {
@@ -177,6 +198,7 @@ export async function runSave(env = process.env, clientOptions = {}) {
       runnerName: endpoint.runnerName,
       key: primaryKey,
       share,
+      shareWithProtected,
       compression: archive.compression,
       uncompressedBytes,
       archiveStream: archive.stream,
@@ -234,6 +256,7 @@ export async function runSave(env = process.env, clientOptions = {}) {
   const speed = formatThroughput(compressedBytes, elapsedMs);
   const clampReason = explainClamp(body.visibility_clamp);
   const clampNote = clampReason ? ` (${clampReason})` : "";
+  const protectedNote = body.allow_protected_read ? ", protected-read: enabled" : "";
   const quotaNote = body.repo_max_bytes
     ? `, repo quota: ${formatBytes(body.repo_bytes)} / ${formatBytes(body.repo_max_bytes)}`
     : "";
@@ -244,7 +267,7 @@ export async function runSave(env = process.env, clientOptions = {}) {
     notice(`@usejog/cache: ${clampReason}`);
   }
   info(
-    `Saved cache "${primaryKey}" (${formatBytes(compressedBytes)} compressed / ${formatBytes(uncompressedBytes)} raw, ${archive.compression}) in ${formatDuration(elapsedMs)}${speed ? ` (${speed})` : ""} [visibility: ${body.visibility || share}${quotaNote}${evictNote}]${clampNote}.`,
+    `Saved cache "${primaryKey}" (${formatBytes(compressedBytes)} compressed / ${formatBytes(uncompressedBytes)} raw, ${archive.compression}) in ${formatDuration(elapsedMs)}${speed ? ` (${speed})` : ""} [visibility: ${body.visibility || share}${protectedNote}${quotaNote}${evictNote}]${clampNote}.`,
   );
 
   return {
@@ -252,6 +275,7 @@ export async function runSave(env = process.env, clientOptions = {}) {
     compressedBytes,
     uncompressedBytes,
     visibility: body.visibility || share,
+    allowProtectedRead: Boolean(body.allow_protected_read),
     visibilityClamp: body.visibility_clamp || "none",
   };
 }
