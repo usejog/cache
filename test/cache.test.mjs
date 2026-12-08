@@ -1038,6 +1038,382 @@ test("client retries transient 502/503, rejects non-cache 200 HTML, handles earl
   });
 });
 
+test("requestRestore and requestSaveCheck default retry policy spans 4 transient 503s and socket errors", async () => {
+  let queue = [];
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    requests += 1;
+    const step = queue.shift();
+    assert.ok(step, "unexpected extra request");
+    if (step.destroySocket) {
+      req.socket.destroy();
+      return;
+    }
+    req.resume();
+    res.writeHead(step.status, { "Content-Type": "application/json", ...(step.headers || {}) });
+    res.end(JSON.stringify(step.body));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // 1. requestRestore retries through 4x 503 unavailable and succeeds on attempt 5 with 13s default base backoff.
+    requests = 0;
+    queue = [
+      { status: 503, body: { error: "unavailable" } },
+      { status: 503, body: { error: "unavailable" } },
+      { status: 503, body: { error: "unavailable" } },
+      { status: 503, body: { error: "unavailable" } },
+      { status: 200, body: { hit: false } },
+    ];
+    const restoreDelays = [];
+    const restored = await requestRestore({
+      origin,
+      runnerName: "jog-test-runner",
+      key: "burst-key",
+      restoreKeys: [],
+      crossBranch: "exact",
+      lookupOnly: false,
+      sleepFn: (ms) => {
+        restoreDelays.push(ms);
+      },
+    });
+    assert.equal(restored.kind, "miss");
+    assert.equal(requests, 5);
+    assert.deepEqual(restoreDelays, [1000, 2000, 4000, 6000]);
+    assert.equal(queue.length, 0);
+
+    // 2. 5 consecutive 503 unavailable exhausts attempts without sleeping after the final attempt.
+    requests = 0;
+    queue = [
+      { status: 503, body: { error: "unavailable" } },
+      { status: 503, body: { error: "unavailable" } },
+      { status: 503, body: { error: "unavailable" } },
+      { status: 503, body: { error: "unavailable" } },
+      { status: 503, headers: { "Retry-After": "7" }, body: { error: "unavailable" } },
+    ];
+    const exhaustedDelays = [];
+    const exhausted = await requestRestore({
+      origin,
+      runnerName: "jog-test-runner",
+      key: "burst-key-exhausted",
+      restoreKeys: [],
+      crossBranch: "exact",
+      lookupOnly: false,
+      sleepFn: (ms) => {
+        exhaustedDelays.push(ms);
+      },
+    });
+    assert.deepEqual(exhausted, {
+      kind: "error",
+      status: 503,
+      code: "unavailable",
+      message: "unavailable",
+      retryAfterMs: 7000,
+    });
+    assert.equal(requests, 5);
+    assert.deepEqual(exhaustedDelays, [1000, 2000, 4000, 6000]);
+
+    // 3. requestSaveCheck retries through 4x 503 unavailable and 504, succeeding on attempt 5.
+    requests = 0;
+    queue = [
+      { status: 503, body: { error: "unavailable" } },
+      { status: 504, body: { error: "gateway_timeout" } },
+      { status: 503, body: { error: "unavailable" } },
+      { status: 503, body: { error: "unavailable" } },
+      { status: 200, body: { status: "available" } },
+    ];
+    const checkDelays = [];
+    const checked = await requestSaveCheck({
+      origin,
+      runnerName: "jog-test-runner",
+      key: "burst-save-key",
+      share: "branch",
+      sleepFn: (ms) => {
+        checkDelays.push(ms);
+      },
+    });
+    assert.equal(checked.kind, "ok");
+    assert.equal(checked.body.status, "available");
+    assert.equal(requests, 5);
+    assert.deepEqual(checkDelays, [1000, 2000, 4000, 6000]);
+
+    // 4. Transient socket resets retry up to default maxAttempts and succeed on attempt 5.
+    requests = 0;
+    queue = [
+      { destroySocket: true },
+      { destroySocket: true },
+      { destroySocket: true },
+      { destroySocket: true },
+      { status: 200, body: { hit: false } },
+    ];
+    const socketDelays = [];
+    const recovered = await requestRestore({
+      origin,
+      runnerName: "jog-test-runner",
+      key: "socket-reset-key",
+      restoreKeys: [],
+      crossBranch: "exact",
+      lookupOnly: false,
+      sleepFn: (ms) => {
+        socketDelays.push(ms);
+      },
+    });
+    assert.equal(recovered.kind, "miss");
+    assert.equal(requests, 5);
+    assert.deepEqual(socketDelays, [1000, 2000, 4000, 6000]);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Retry-After header is parsed, clamped at 12s, and invalid or negative headers are ignored", async () => {
+  let queue = [];
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    requests += 1;
+    const step = queue.shift();
+    assert.ok(step, "unexpected extra request");
+    req.resume();
+    res.writeHead(step.status, { "Content-Type": "application/json", ...(step.headers || {}) });
+    res.end(JSON.stringify(step.body));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const fixedNowMs = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const nowFn = () => fixedNowMs;
+
+  try {
+    // 1. Integer delta-seconds: >base uses header, <base keeps base, >12s clamps to 12s, huge overflows clamp to 12s.
+    requests = 0;
+    queue = [
+      { status: 503, headers: { "Retry-After": "7" }, body: { error: "unavailable" } },
+      { status: 503, headers: { "Retry-After": "1" }, body: { error: "unavailable" } },
+      { status: 503, headers: { "Retry-After": "60" }, body: { error: "unavailable" } },
+      { status: 503, headers: { "Retry-After": "9".repeat(400) }, body: { error: "unavailable" } },
+      { status: 200, body: { hit: false } },
+    ];
+    const intDelays = [];
+    const res1 = await requestRestore({
+      origin,
+      runnerName: "jog-test-runner",
+      key: "ra-int",
+      restoreKeys: [],
+      crossBranch: "exact",
+      lookupOnly: false,
+      sleepFn: (ms) => {
+        intDelays.push(ms);
+      },
+      nowFn,
+    });
+    assert.equal(res1.kind, "miss");
+    assert.equal(requests, 5);
+    assert.deepEqual(intDelays, [7000, 2000, 12_000, 12_000]);
+
+    // 2. HTTP-date formats (IMF-fixdate, asctime, future clamped, past ignored).
+    requests = 0;
+    queue = [
+      { status: 503, headers: { "Retry-After": "Thu, 01 Jan 2026 00:00:09 GMT" }, body: { error: "unavailable" } },
+      { status: 503, headers: { "Retry-After": "Thu Jan  1 00:00:08 2026" }, body: { error: "unavailable" } },
+      { status: 503, headers: { "Retry-After": "Thu, 01 Jan 2026 01:00:00 GMT" }, body: { error: "unavailable" } },
+      { status: 503, headers: { "Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT" }, body: { error: "unavailable" } },
+      { status: 200, body: { hit: false } },
+    ];
+    const dateDelays = [];
+    const res2 = await requestRestore({
+      origin,
+      runnerName: "jog-test-runner",
+      key: "ra-date",
+      restoreKeys: [],
+      crossBranch: "exact",
+      lookupOnly: false,
+      retryDelaysMs: [1000, 2000, 4000, 6000],
+      sleepFn: (ms) => {
+        dateDelays.push(ms);
+      },
+      nowFn,
+    });
+    assert.equal(res2.kind, "miss");
+    assert.equal(requests, 5);
+    assert.deepEqual(dateDelays, [9000, 8000, 12_000, 6000]);
+
+    // 3. Invalid and negative Retry-After values are ignored (including V8 Date.parse traps like "-2099").
+    for (const badHeader of ["-5", "-2099", "+2099", "1.5", "not-a-date", "5, 10", ""]) {
+      requests = 0;
+      queue = [{ status: 503, headers: { "Retry-After": badHeader }, body: { error: "unavailable" } }];
+      const errRes = await requestRestore({
+        origin,
+        runnerName: "jog-test-runner",
+        key: "ra-bad",
+        restoreKeys: [],
+        crossBranch: "exact",
+        lookupOnly: false,
+        maxAttempts: 1,
+        nowFn,
+      });
+      assert.equal(errRes.kind, "error");
+      assert.equal("retryAfterMs" in errRes, false, `bad Retry-After ${JSON.stringify(badHeader)} must be ignored`);
+    }
+
+    // 4. Retry-After: 0 sets retryAfterMs=0 and falls back to baseDelayMs on retry.
+    requests = 0;
+    queue = [
+      { status: 503, headers: { "Retry-After": "0" }, body: { error: "unavailable" } },
+      { status: 503, headers: { "Retry-After": "0" }, body: { error: "unavailable" } },
+    ];
+    const zeroDelays = [];
+    const zeroRes = await requestSaveCheck({
+      origin,
+      runnerName: "jog-test-runner",
+      key: "ra-zero",
+      share: "branch",
+      maxAttempts: 2,
+      retryDelaysMs: [1500],
+      sleepFn: (ms) => {
+        zeroDelays.push(ms);
+      },
+      nowFn,
+    });
+    assert.equal(zeroRes.kind, "error");
+    assert.equal(zeroRes.retryAfterMs, 0);
+    assert.deepEqual(zeroDelays, [1500]);
+
+    // 5. requestSaveCheck honors Retry-After even when retryDelaysMs is [0].
+    requests = 0;
+    queue = [
+      { status: 503, headers: { "Retry-After": "9" }, body: { error: "unavailable" } },
+      { status: 200, body: { status: "available" } },
+    ];
+    const saveRaDelays = [];
+    const saveRaOk = await requestSaveCheck({
+      origin,
+      runnerName: "jog-test-runner",
+      key: "ra-save-check",
+      share: "branch",
+      retryDelaysMs: [0],
+      sleepFn: (ms) => {
+        saveRaDelays.push(ms);
+      },
+      nowFn,
+    });
+    assert.equal(saveRaOk.kind, "ok");
+    assert.equal(requests, 2);
+    assert.deepEqual(saveRaDelays, [9000]);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("non-retryable statuses (503 blob_cache_not_configured, 403, 400) and invalid maxAttempts never retry", async () => {
+  let nextResponse = null;
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    requests += 1;
+    req.resume();
+    res.writeHead(nextResponse.status, { "Content-Type": "application/json", ...(nextResponse.headers || {}) });
+    res.end(JSON.stringify(nextResponse.body));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const cases = [
+      {
+        name: "503 blob_cache_not_configured",
+        response: { status: 503, headers: { "Retry-After": "5" }, body: { error: "blob_cache_not_configured" } },
+        expectedKind: "not_configured",
+      },
+      {
+        name: "403 blob_cache_disabled",
+        response: { status: 403, headers: { "Retry-After": "5" }, body: { error: "blob_cache_disabled" } },
+        expectedKind: "disabled",
+      },
+      {
+        name: "403 forbidden",
+        response: { status: 403, headers: { "Retry-After": "5" }, body: { error: "forbidden" } },
+        expectedKind: "error",
+      },
+      {
+        name: "400 bad_request",
+        response: { status: 400, headers: { "Retry-After": "5" }, body: { error: "bad_request" } },
+        expectedKind: "error",
+      },
+    ];
+
+    for (const tc of cases) {
+      nextResponse = tc.response;
+      requests = 0;
+      const delays = [];
+      const res = await requestRestore({
+        origin,
+        runnerName: "jog-test-runner",
+        key: "no-retry-key",
+        restoreKeys: [],
+        crossBranch: "exact",
+        lookupOnly: false,
+        sleepFn: (ms) => {
+          delays.push(ms);
+        },
+      });
+      assert.equal(res.kind, tc.expectedKind, `${tc.name} restore kind`);
+      assert.equal(requests, 1, `${tc.name} restore must not retry`);
+      assert.deepEqual(delays, [], `${tc.name} restore must not sleep`);
+
+      requests = 0;
+      const checkRes = await requestSaveCheck({
+        origin,
+        runnerName: "jog-test-runner",
+        key: "no-retry-key",
+        share: "branch",
+        sleepFn: (ms) => {
+          delays.push(ms);
+        },
+      });
+      assert.equal(checkRes.kind, tc.expectedKind, `${tc.name} save/check kind`);
+      assert.equal(requests, 1, `${tc.name} save/check must not retry`);
+      assert.deepEqual(delays, [], `${tc.name} save/check must not sleep`);
+    }
+
+    // maxAttempts upper bound (6) is accepted; out-of-range values fail fast with AssertionError.
+    requests = 0;
+    nextResponse = { status: 200, body: { hit: false } };
+    const sixOk = await requestRestore({
+      origin,
+      runnerName: "jog-test-runner",
+      key: "max-6-key",
+      restoreKeys: [],
+      crossBranch: "exact",
+      lookupOnly: false,
+      maxAttempts: 6,
+    });
+    assert.equal(sixOk.kind, "miss");
+    assert.equal(requests, 1);
+
+    for (const badMax of [0, 7, 1.5]) {
+      requests = 0;
+      await assert.rejects(
+        () =>
+          requestRestore({
+            origin,
+            runnerName: "jog-test-runner",
+            key: "bad-max-key",
+            restoreKeys: [],
+            crossBranch: "exact",
+            lookupOnly: false,
+            maxAttempts: badMax,
+          }),
+        assert.AssertionError,
+      );
+      assert.equal(requests, 0);
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test("timeouts are non-retryable and restore separates pre-header metadata timeout from mid-stream idle timeout", async () => {
   await withTempDir("jog-timeouts-", async (tmp) => {
     let checkAttempts = 0;

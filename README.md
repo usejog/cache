@@ -21,7 +21,7 @@ On a primary `key` miss, `usejog/cache@v1` saves the cache automatically in its 
 
 ## Sharing & promotion
 
-Jog derives every job's trust tier, branch scope, and commit provenance directly from GitHub—workflows never choose their own trust tier, and fork PRs always stay isolated.
+Jog derives every job's trust tier, branch scope, and commit provenance directly from GitHub—workflows never choose their own trust tier. **Fork PRs do not write to shared, branch, or `main`/protected caches** (and in public repositories, and private repositories Jog has seen public before, Jog refuses fork PRs altogether so they never run on Jog).
 
 Three small, symmetric knobs control sharing:
 
@@ -163,14 +163,15 @@ Use `usejog/cache@v1` when you want PR-to-PR sharing (`share: pr`), protected-br
 
 ## Non-Jog runners and rollout behavior
 
-Jog Cache is enabled per organization in Jog settings (off by default). On a non-Jog runner (for example, in a mixed GitHub/Jog matrix) or when Jog Cache is disabled:
+Jog Cache is enabled by default for every organization with **100 GB of free cache** (more than Blacksmith or GitHub). Organization owners can switch back to GitHub's Actions cache at any time on the Cache page at `https://usejog.com/account`. On a non-Jog runner (for example, in a mixed GitHub/Jog matrix) or when an organization switches to GitHub's Actions cache:
 
 - Restore logs a single message and reports a cache miss (`cache-hit: false`, `cache-source: none`) so the job continues normally, unless `fail-on-cache-miss: true` is set.
 - Save skips cleanly with `cache-saved: false`.
 
 ## Pricing and quotas
 
-- **100 GB free** shared across all repositories in an organization (decimal GB = 1,000,000,000 bytes), metered on compressed bytes in committed entries.
+- **100 GB free** shared across all repositories in an organization — more than Blacksmith or GitHub (decimal GB = 1,000,000,000 bytes), metered on compressed bytes in committed entries.
+- **Free host sticky disk caching** across all Jog cache backends (Actions cache, Docker images and BuildKit layers, Ubuntu `apt`, Go build cache, and Bazel's remote cache).
 - **$0.04 per GB-month** (30-day month, metered per second) for stored data above 100 GB.
 - **$0 transaction fees** for saving, replacing, or restoring entries.
 - **Defaults:** 100 GB organization cap and 7-day idle retention (configurable from 1 to 90 days in Jog settings, with LRU eviction when space is needed).

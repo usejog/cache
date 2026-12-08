@@ -12,8 +12,21 @@ const MAX_JSON_RESPONSE_BYTES = 1024 * 1024;
 const DEFAULT_METADATA_TIMEOUT_MS = 45_000;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 120_000;
 const DEFAULT_SAVE_IDLE_TIMEOUT_MS = 12 * 60 * 1000;
-const DEFAULT_MAX_ATTEMPTS = 3;
-const DEFAULT_RETRY_DELAYS_MS = [250, 750];
+// Bounded retry policy for transient 502/503/504 and socket errors:
+// - jog-cache holds a runner for 5-10s (controlHoldShortest..controlHoldLongest)
+//   after Control returns 503 unavailable, so 1 + 2 + 4 + 6 = 13s base backoff
+//   spans past a full hold.
+// - Retry-After is honored up to MAX_RETRY_AFTER_MS (12s) per attempt.
+const DEFAULT_MAX_ATTEMPTS = 5;
+const DEFAULT_RETRY_DELAYS_MS = [1000, 2000, 4000, 6000];
+const MAX_RETRY_AFTER_MS = 12_000;
+
+// RFC 9110 §5.6.7 HTTP-date formats (IMF-fixdate, obsolete RFC 850, and asctime).
+// Matching explicitly avoids V8's permissive Date.parse accepting bare numbers like "-2099".
+const HTTP_DATE_IMF_OR_RFC850 =
+  /^(?:[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4}|[A-Za-z]+, \d{2}-[A-Za-z]{3}-\d{2}) \d{2}:\d{2}:\d{2} GMT$/;
+const HTTP_DATE_ASCTIME =
+  /^[A-Za-z]{3} [A-Za-z]{3} (?:\d{2}| \d) \d{2}:\d{2}:\d{2} \d{4}$/;
 
 class TimeoutError extends Error {
   constructor(message) {
@@ -68,7 +81,31 @@ function readJsonBody(res, maxBytes = MAX_JSON_RESPONSE_BYTES) {
   });
 }
 
-function classifyError(status, headers, body) {
+function parseRetryAfterMs(headers, nowMs = Date.now()) {
+  const raw = headers?.["retry-after"];
+  if (typeof raw !== "string") return undefined;
+  const value = raw.trim();
+  if (!value) return undefined;
+
+  if (/^\d+$/.test(value)) {
+    const seconds = Number(value);
+    return Math.min(MAX_RETRY_AFTER_MS, seconds * 1000);
+  }
+
+  let parsedMs = Number.NaN;
+  if (HTTP_DATE_IMF_OR_RFC850.test(value)) {
+    parsedMs = Date.parse(value);
+  } else if (HTTP_DATE_ASCTIME.test(value)) {
+    parsedMs = Date.parse(`${value} GMT`);
+  }
+  if (!Number.isFinite(parsedMs) || !Number.isFinite(nowMs)) return undefined;
+
+  const deltaMs = parsedMs - nowMs;
+  if (deltaMs < 0) return undefined;
+  return Math.min(MAX_RETRY_AFTER_MS, deltaMs);
+}
+
+function classifyError(status, headers, body, nowMs = Date.now()) {
   if (status === 403 && headers["jog-narrowed"] === "refused") {
     return { kind: "narrowed", status, code: "narrowed" };
   }
@@ -78,11 +115,13 @@ function classifyError(status, headers, body) {
   if (status === 503 && body?.error === "blob_cache_not_configured") {
     return { kind: "not_configured", status, code: "blob_cache_not_configured" };
   }
+  const retryAfterMs = parseRetryAfterMs(headers, nowMs);
   return {
     kind: "error",
     status,
     code: body?.error || `http_${status}`,
     message: body?.message || body?.error || `HTTP ${status}`,
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
   };
 }
 
@@ -96,21 +135,35 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function withBoundedRetry(fn, { maxAttempts = DEFAULT_MAX_ATTEMPTS, retryDelaysMs = DEFAULT_RETRY_DELAYS_MS } = {}) {
-  assert.ok(Number.isInteger(maxAttempts) && maxAttempts >= 1 && maxAttempts <= 5, "maxAttempts out of range");
+async function withBoundedRetry(
+  fn,
+  {
+    maxAttempts = DEFAULT_MAX_ATTEMPTS,
+    retryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
+    sleepFn = sleep,
+  } = {},
+) {
+  assert.ok(Number.isInteger(maxAttempts) && maxAttempts >= 1 && maxAttempts <= 6, "maxAttempts out of range");
+  assert.ok(typeof sleepFn === "function", "sleepFn must be a function");
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    let retryAfterMs;
     try {
       const result = await fn();
       if (!isRetryableResult(result) || attempt + 1 === maxAttempts) {
         return result;
       }
+      retryAfterMs = result.retryAfterMs;
     } catch (err) {
       if (err instanceof TimeoutError || err instanceof assert.AssertionError || attempt + 1 === maxAttempts) {
         throw err;
       }
     }
-    const delayMs = retryDelaysMs[attempt] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 0;
-    await sleep(delayMs);
+    const baseDelayMs = retryDelaysMs[attempt] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 0;
+    const delayMs =
+      retryAfterMs !== undefined && retryAfterMs > 0
+        ? Math.max(baseDelayMs, Math.min(MAX_RETRY_AFTER_MS, retryAfterMs))
+        : baseDelayMs;
+    await sleepFn(delayMs);
   }
   assert.fail("unreachable: withBoundedRetry always returns or throws");
 }
@@ -126,6 +179,7 @@ function requestRestoreOnce({
   lookupOnly,
   metadataTimeoutMs,
   streamIdleTimeoutMs,
+  nowFn = Date.now,
 }) {
   const url = new URL("/jog-cache/v1/restore", origin);
   const payload = Buffer.from(
@@ -172,7 +226,7 @@ function requestRestoreOnce({
           if (status !== 200) {
             const body = await readJsonBody(res);
             req.setTimeout(0);
-            finishResolve(classifyError(status, res.headers, body));
+            finishResolve(classifyError(status, res.headers, body, nowFn()));
             return;
           }
           if (contentType.includes("application/json")) {
@@ -281,12 +335,15 @@ export function requestRestore({
   streamIdleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS,
   maxAttempts = DEFAULT_MAX_ATTEMPTS,
   retryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
+  sleepFn = sleep,
+  nowFn = Date.now,
 }) {
   assert.ok(typeof origin === "string" && origin.length > 0, "origin is required");
   assert.ok(typeof runnerName === "string" && runnerName.length > 0, "runnerName is required");
   assert.ok(typeof key === "string" && key.length > 0, "key is required");
   assert.ok(Number.isFinite(metadataTimeoutMs) && metadataTimeoutMs > 0, "metadataTimeoutMs must be positive");
   assert.ok(Number.isFinite(streamIdleTimeoutMs) && streamIdleTimeoutMs > 0, "streamIdleTimeoutMs must be positive");
+  assert.ok(typeof nowFn === "function", "nowFn must be a function");
   return withBoundedRetry(
     () =>
       requestRestoreOnce({
@@ -300,12 +357,13 @@ export function requestRestore({
         lookupOnly,
         metadataTimeoutMs,
         streamIdleTimeoutMs,
+        nowFn,
       }),
-    { maxAttempts, retryDelaysMs },
+    { maxAttempts, retryDelaysMs, sleepFn },
   );
 }
 
-function requestSaveCheckOnce({ origin, runnerName, key, share, shareWithProtected = false, timeoutMs }) {
+function requestSaveCheckOnce({ origin, runnerName, key, share, shareWithProtected = false, timeoutMs, nowFn = Date.now }) {
   const url = new URL("/jog-cache/v1/save/check", origin);
   const payload = Buffer.from(
     JSON.stringify({ key, share, share_with_protected: Boolean(shareWithProtected) }),
@@ -341,7 +399,7 @@ function requestSaveCheckOnce({ origin, runnerName, key, share, shareWithProtect
           const body = await readJsonBody(res);
           req.setTimeout(0);
           if (status !== 200) {
-            finishResolve(classifyError(status, res.headers, body));
+            finishResolve(classifyError(status, res.headers, body, nowFn()));
             return;
           }
           finishResolve({ kind: "ok", body });
@@ -373,14 +431,17 @@ export function requestSaveCheck({
   timeoutMs = DEFAULT_METADATA_TIMEOUT_MS,
   maxAttempts = DEFAULT_MAX_ATTEMPTS,
   retryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
+  sleepFn = sleep,
+  nowFn = Date.now,
 }) {
   assert.ok(typeof origin === "string" && origin.length > 0, "origin is required");
   assert.ok(typeof runnerName === "string" && runnerName.length > 0, "runnerName is required");
   assert.ok(typeof key === "string" && key.length > 0, "key is required");
   assert.ok(Number.isFinite(timeoutMs) && timeoutMs > 0, "timeoutMs must be positive");
+  assert.ok(typeof nowFn === "function", "nowFn must be a function");
   return withBoundedRetry(
-    () => requestSaveCheckOnce({ origin, runnerName, key, share, shareWithProtected, timeoutMs }),
-    { maxAttempts, retryDelaysMs },
+    () => requestSaveCheckOnce({ origin, runnerName, key, share, shareWithProtected, timeoutMs, nowFn }),
+    { maxAttempts, retryDelaysMs, sleepFn },
   );
 }
 
