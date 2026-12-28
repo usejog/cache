@@ -7,6 +7,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 
 import { VALID_COMPRESSIONS } from "./runtime.mjs";
+import { createTarValidator } from "./tar.mjs";
 
 const MAX_STDERR_BYTES = 8192;
 
@@ -175,8 +176,9 @@ export function createArchiveStream({ rootDir, relativePaths, compression }) {
  * Extracts a compressed (or raw) tar stream directly into `extractRoot` with
  * zero intermediate archive temp file.
  *
- * Security: never passes `-P` / `--absolute-names`, so both GNU tar and BSD
- * tar refuse `..` path traversal and leading `/` escapes.
+ * A streaming tar validator runs before the host tar implementation and
+ * rejects absolute/`..` member paths, symlink traversal, escaping hardlinks,
+ * special files, sparse entries, and malformed metadata before tar sees them.
  */
 export async function extractArchiveStream({ inputStream, extractRoot, compression }) {
   assert.ok(typeof extractRoot === "string" && extractRoot.length > 0, "extractRoot is required");
@@ -192,24 +194,36 @@ export async function extractArchiveStream({ inputStream, extractRoot, compressi
 
   fs.mkdirSync(extractRoot, { recursive: true });
 
-  // GNU tar and BSD tar both refuse `..` traversal without `-P`.
-  // `--no-same-owner` avoids root-chown surprises while preserving executable modes.
+  // GNU tar and BSD tar both refuse `..` traversal without `-P`, but their
+  // checks vary by version and platform; validate the uncompressed tar stream
+  // ourselves before any member header reaches tar.
   const tar = spawnTool(
     "tar",
     ["-C", extractRoot, "--no-same-owner", "-xf", "-"],
     ["pipe", "ignore", "pipe"],
   );
-  const children = [tar];
-  let writerStream = tar.proc.stdin;
+  const tarStdin = tar.proc.stdin;
+  tarStdin.on("error", () => {
+    // Handled by process close / stream error.
+  });
+  const validator = createTarValidator();
+  const validatorDone = new Promise((resolve, reject) => {
+    validator.once("error", (err) => {
+      reject(new Error(`Invalid cache archive: ${err.message}`));
+    });
+    validator.once("end", () => resolve());
+  });
 
+  const children = [tar];
+  let writerStream;
   if (codec !== "none") {
     const zstd = spawnTool("zstd", ["-d", "-T0", "-c"], ["pipe", "pipe", "pipe"]);
-    zstd.proc.stdout.pipe(tar.proc.stdin);
-    tar.proc.stdin.on("error", () => {
-      // Handled by exit status check.
-    });
+    zstd.proc.stdout.pipe(validator).pipe(tarStdin);
     children.push(zstd);
     writerStream = zstd.proc.stdin;
+  } else {
+    validator.pipe(tarStdin);
+    writerStream = validator;
   }
 
   writerStream.on("error", () => {
@@ -218,6 +232,10 @@ export async function extractArchiveStream({ inputStream, extractRoot, compressi
 
   let streamedBytes = 0;
   let streamEndedCleanly = false;
+
+  // Attach exit listeners before flowing input so an early validator failure
+  // cannot kill a child before waitForChildren starts observing it.
+  const procsDone = waitForChildren(children);
 
   const pipeDone = new Promise((resolve, reject) => {
     let settled = false;
@@ -248,10 +266,8 @@ export async function extractArchiveStream({ inputStream, extractRoot, compressi
     });
   });
 
-  const procsDone = waitForChildren(children);
-
   try {
-    await Promise.all([pipeDone, procsDone]);
+    await Promise.all([pipeDone, procsDone, validatorDone]);
   } catch (err) {
     inputStream.unpipe(writerStream);
     if (!inputStream.destroyed) inputStream.destroy();

@@ -8,7 +8,7 @@ import { Readable } from "node:stream";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 
-import { extractArchiveStream } from "../dist/archive.mjs";
+import { createArchiveStream, extractArchiveStream } from "../dist/archive.mjs";
 import { requestRestore, requestSaveCheck } from "../dist/client.mjs";
 import { globToRegExp, resolveCachePaths, resolveExtractRoot } from "../dist/paths.mjs";
 import { runRestore } from "../dist/restore.mjs";
@@ -56,6 +56,50 @@ function stateToEnv(stateFile) {
     out[`STATE_${k}`] = v;
   }
   return out;
+}
+
+function tarOctal(value, length) {
+  return `${value.toString(8).padStart(length - 1, "0")}\0`;
+}
+
+function makeTarHeader(name, { size = 0, type = "0", linkname = "", prefix = "" } = {}) {
+  const block = Buffer.alloc(512);
+  block.write(name.slice(0, 100), 0, "utf8");
+  block.write(tarOctal(0o644, 8), 100, "ascii");
+  block.write(tarOctal(0, 8), 108, "ascii");
+  block.write(tarOctal(0, 8), 116, "ascii");
+  block.write(tarOctal(size, 12), 124, "ascii");
+  block.write(tarOctal(0, 12), 136, "ascii");
+  block.fill(0x20, 148, 156);
+  block.write(type.slice(0, 1), 156, "ascii");
+  if (linkname) block.write(linkname.slice(0, 100), 157, "utf8");
+  block.write("ustar\0", 257, "ascii");
+  block.write("00", 263, "ascii");
+  if (prefix) block.write(prefix.slice(0, 155), 345, "utf8");
+  let checksum = 0;
+  for (let i = 0; i < 512; i += 1) checksum += block[i];
+  block.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, "ascii");
+  return block;
+}
+
+function makeTarEntry(name, data, options = {}) {
+  const payload = Buffer.isBuffer(data) ? data : Buffer.from(data || "");
+  const header = makeTarHeader(name, { ...options, size: payload.length });
+  const padding = Buffer.alloc((512 - (payload.length % 512)) % 512);
+  return Buffer.concat([header, payload, padding]);
+}
+
+function paxRecord(key, value) {
+  const text = ` ${key}=${value}\n`;
+  let length = Buffer.byteLength(text) + 1;
+  while (String(length).length + Buffer.byteLength(text) !== length) {
+    length = String(length).length + Buffer.byteLength(text);
+  }
+  return `${length}${text}`;
+}
+
+function tarEnd() {
+  return Buffer.alloc(1024);
 }
 
 function withTempDir(prefix, fn) {
@@ -1506,6 +1550,136 @@ test("timeouts are non-retryable and restore separates pre-header metadata timeo
       stallServer.closeAllConnections();
       await new Promise((resolve) => stallServer.close(resolve));
     }
+  });
+});
+
+test("tar validator rejects unsafe archive members before host tar sees them", async () => {
+  await withTempDir("jog-tar-safety-", async (tmp) => {
+    const extractInto = async (archive, name) => {
+      const dest = fs.mkdtempSync(path.join(tmp, `dest-${name}-`));
+      const stream = Readable.from([archive]);
+      let error = null;
+      try {
+        await extractArchiveStream({ inputStream: stream, extractRoot: dest, compression: "none" });
+      } catch (err) {
+        error = err;
+      }
+      return { dest, error };
+    };
+
+    // Parent traversal.
+    const traversal = await extractInto(
+      Buffer.concat([makeTarEntry("../escape.txt", "pwn"), tarEnd()]),
+      "traversal",
+    );
+    assert.match(traversal.error?.message || "", /contains '\.\.'/);
+    assert.equal(fs.existsSync(path.join(path.dirname(traversal.dest), "escape.txt")), false);
+    assert.deepEqual(fs.readdirSync(traversal.dest), []);
+
+    // Absolute member path.
+    const absolute = await extractInto(
+      Buffer.concat([makeTarEntry("/abs-escape.txt", "pwn"), tarEnd()]),
+      "absolute",
+    );
+    assert.match(absolute.error?.message || "", /must be relative/);
+    assert.deepEqual(fs.readdirSync(absolute.dest), []);
+
+    // Writing through a symlink created earlier in the same archive.
+    const outside = path.join(tmp, "outside-symlink-target");
+    fs.mkdirSync(outside, { recursive: true });
+    const symlinkWrite = await extractInto(
+      Buffer.concat([
+        makeTarEntry("link", "", { type: "2", linkname: outside }),
+        makeTarEntry("link/evil.txt", "pwn"),
+        tarEnd(),
+      ]),
+      "symlink-write",
+    );
+    assert.match(symlinkWrite.error?.message || "", /through symlink 'link'/);
+    assert.deepEqual(fs.readdirSync(outside), []);
+    assert.equal(fs.existsSync(path.join(symlinkWrite.dest, "link", "evil.txt")), false);
+
+    // Escaping hardlink target.
+    const hardlink = await extractInto(
+      Buffer.concat([makeTarEntry("leak.txt", "", { type: "1", linkname: "../secret" }), tarEnd()]),
+      "hardlink",
+    );
+    assert.match(hardlink.error?.message || "", /hardlink target path contains '\.\.'/);
+    assert.equal(fs.existsSync(path.join(hardlink.dest, "leak.txt")), false);
+
+    // Special files.
+    const fifo = await extractInto(
+      Buffer.concat([makeTarEntry("pipe", "", { type: "6" }), tarEnd()]),
+      "fifo",
+    );
+    assert.match(fifo.error?.message || "", /Unsafe tar member type '6'/);
+    const device = await extractInto(
+      Buffer.concat([makeTarEntry("null", "", { type: "3" }), tarEnd()]),
+      "device",
+    );
+    assert.match(device.error?.message || "", /Unsafe tar member type '3'/);
+
+    // PAX path overrides are validated before the following safe member is forwarded.
+    const paxPayload = Buffer.from(paxRecord("path", "../pax-escape.txt"), "utf8");
+    const pax = await extractInto(
+      Buffer.concat([
+        makeTarEntry("PaxHeaders/safe.txt", paxPayload, { type: "x" }),
+        makeTarEntry("safe.txt", "data"),
+        tarEnd(),
+      ]),
+      "pax",
+    );
+    assert.match(pax.error?.message || "", /contains '\.\.'/);
+    assert.deepEqual(fs.readdirSync(pax.dest), []);
+
+    // GNU longname overrides are validated before the following member is forwarded.
+    const gnuName = Buffer.concat([Buffer.from("../gnu-escape.txt", "utf8"), Buffer.from([0])]);
+    const gnuLong = await extractInto(
+      Buffer.concat([
+        makeTarEntry("././@LongLink", gnuName, { type: "L" }),
+        makeTarEntry("safe.txt", "data"),
+        tarEnd(),
+      ]),
+      "gnu-long",
+    );
+    assert.match(gnuLong.error?.message || "", /contains '\.\.'/);
+    assert.deepEqual(fs.readdirSync(gnuLong.dest), []);
+
+    // Corrupt header checksum.
+    const badChecksumEntry = Buffer.from(makeTarEntry("x.txt", "data"));
+    badChecksumEntry[0] ^= 0x01;
+    const checksum = await extractInto(Buffer.concat([badChecksumEntry, tarEnd()]), "checksum");
+    assert.match(checksum.error?.message || "", /header checksum/);
+    assert.deepEqual(fs.readdirSync(checksum.dest), []);
+
+    // Legitimate symlinks with absolute targets are still allowed when not traversed.
+    const plainSymlink = await extractInto(
+      Buffer.concat([makeTarEntry("link", "", { type: "2", linkname: "/etc/hosts" }), tarEnd()]),
+      "plain-symlink",
+    );
+    assert.equal(plainSymlink.error, null);
+    assert.equal(fs.readlinkSync(path.join(plainSymlink.dest, "link")), "/etc/hosts");
+
+    // Long paths emitted by the host tar (PAX or GNU longname) still round-trip.
+    const longSource = path.join(tmp, "long-source");
+    const longRel = Array.from({ length: 5 }, (_, i) => `segment-${i}-${"x".repeat(30)}`).join("/");
+    fs.mkdirSync(path.join(longSource, longRel), { recursive: true });
+    fs.writeFileSync(path.join(longSource, longRel, "file.txt"), "long-path-ok");
+    const longArchive = createArchiveStream({
+      rootDir: longSource,
+      relativePaths: [longRel],
+      compression: "none",
+    });
+    const longChunks = [];
+    for await (const chunk of longArchive.stream) longChunks.push(chunk);
+    await longArchive.done;
+    const longDest = fs.mkdtempSync(path.join(tmp, "dest-long-"));
+    await extractArchiveStream({
+      inputStream: Readable.from([Buffer.concat(longChunks)]),
+      extractRoot: longDest,
+      compression: "none",
+    });
+    assert.equal(fs.readFileSync(path.join(longDest, longRel, "file.txt"), "utf8"), "long-path-ok");
   });
 });
 

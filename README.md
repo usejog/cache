@@ -112,6 +112,8 @@ Lookup order:
 5. `restore-keys` prefixes in same-or-higher `share: pr` entries (`cross-branch: prefix`).
 6. `restore-keys` prefixes in promoted entries (`Protected` jobs with `promote: prefix`).
 
+Archive extraction is also validated client-side before `tar` runs: members with absolute or `..` paths, writes through archive symlinks, hardlinks targeting outside the extraction root, device/FIFO/special entries, sparse entries, malformed PAX/GNU metadata, and bad header checksums are rejected.
+
 ## Stock `actions/cache` vs `usejog/cache@v1`
 
 When Jog Cache is enabled for your organization, existing workflows using stock `actions/cache` (such as `actions/cache@v5`) automatically store and restore through Jog with no workflow changes (misses fall back to GitHub's cache service).
