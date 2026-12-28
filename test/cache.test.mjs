@@ -86,6 +86,9 @@ async function withMockHostCache(fn) {
     saveStatusOverride: null,
     transientRestoreFailures: 0,
     transientCheckFailures: 0,
+    transientSaveFailures: 0,
+    transientSaveRetryAfter: 0,
+    destroySaveSockets: 0,
     restoreErrorStatus: 0,
     nonCache200: false,
     earlySave413: false,
@@ -175,6 +178,21 @@ async function withMockHostCache(fn) {
 
     if (req.url === "/jog-cache/v1/save") {
       state.saveCalls += 1;
+      if (state.destroySaveSockets > 0) {
+        state.destroySaveSockets -= 1;
+        req.socket.destroy();
+        return;
+      }
+      if (state.transientSaveFailures > 0) {
+        state.transientSaveFailures -= 1;
+        const headers = { "Content-Type": "application/json", Connection: "close" };
+        if (state.transientSaveRetryAfter > 0) {
+          headers["Retry-After"] = String(state.transientSaveRetryAfter);
+        }
+        res.writeHead(503, headers);
+        res.end(JSON.stringify({ error: "unavailable" }));
+        return;
+      }
       if (state.notConfiguredOnSaveUpload) {
         res.writeHead(503, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "blob_cache_not_configured" }));
@@ -653,6 +671,78 @@ test("save statuses: already_exists, in_progress, exceeds_repo_limit, pending_mi
 
       // Re-saving same key hits already_exists on pre-check.
       assert.equal((await runSave({ ...baseEnv, INPUT_KEY: "k-clamped" })).reason, "already_exists");
+    });
+  });
+});
+
+test("save uploads retry transient 503 and socket errors by rebuilding the archive stream", async () => {
+  await withTempDir("jog-upload-retry-", async (tmp) => {
+    await withMockHostCache(async ({ origin, state, blobs }) => {
+      fs.writeFileSync(path.join(tmp, "payload.txt"), "upload payload");
+      const baseEnv = {
+        GITHUB_WORKSPACE: tmp,
+        GITHUB_OUTPUT: path.join(tmp, "out.txt"),
+        JOG_CACHE_URL: origin,
+        RUNNER_NAME: "jog-test-runner",
+        INPUT_PATH: "payload.txt",
+        INPUT_COMPRESSION: "none",
+      };
+
+      // 1. Two transient 503 responses honoring Retry-After, then success on attempt 3.
+      state.transientSaveFailures = 2;
+      state.transientSaveRetryAfter = 2;
+      const delays = [];
+      const saved = await runSave(
+        { ...baseEnv, INPUT_KEY: "retry-upload-key" },
+        { retryDelaysMs: [100, 200, 300, 400], sleepFn: (ms) => delays.push(ms) },
+      );
+      assert.equal(saved.saved, true);
+      assert.equal(state.saveCalls, 3);
+      assert.deepEqual(delays, [2000, 2000]);
+      assert.equal(blobs.has("retry-upload-key"), true);
+
+      // 2. A destroyed upload socket is retried with the normal backoff schedule.
+      state.transientSaveRetryAfter = 0;
+      state.destroySaveSockets = 1;
+      state.saveCalls = 0;
+      const socketDelays = [];
+      const socketSaved = await runSave(
+        { ...baseEnv, INPUT_KEY: "retry-socket-key", GITHUB_OUTPUT: path.join(tmp, "socket.out") },
+        { retryDelaysMs: [150, 250], sleepFn: (ms) => socketDelays.push(ms) },
+      );
+      assert.equal(socketSaved.saved, true);
+      assert.equal(state.saveCalls, 2);
+      assert.deepEqual(socketDelays, [150]);
+      assert.equal(blobs.has("retry-socket-key"), true);
+
+      // 3. Exhausted retryable failures stop at maxAttempts and surface the final error.
+      state.transientSaveFailures = 5;
+      state.saveCalls = 0;
+      const exhaustedDelays = [];
+      const exhausted = await runSave(
+        { ...baseEnv, INPUT_KEY: "exhausted-key", GITHUB_OUTPUT: path.join(tmp, "exhausted.out") },
+        { maxAttempts: 3, retryDelaysMs: [10, 20, 30], sleepFn: (ms) => exhaustedDelays.push(ms) },
+      );
+      assert.equal(exhausted.saved, false);
+      assert.equal(exhausted.reason, "unavailable");
+      assert.equal(state.saveCalls, 3);
+      assert.deepEqual(exhaustedDelays, [10, 20]);
+      assert.equal(blobs.has("exhausted-key"), false);
+      state.transientSaveFailures = 0;
+
+      // 4. Non-retryable early 413 responses are never retried.
+      state.earlySave413 = true;
+      state.saveCalls = 0;
+      const noRetryDelays = [];
+      const tooLarge = await runSave(
+        { ...baseEnv, INPUT_KEY: "too-large-key", GITHUB_OUTPUT: path.join(tmp, "large.out") },
+        { retryDelaysMs: [10, 20], sleepFn: (ms) => noRetryDelays.push(ms) },
+      );
+      assert.equal(tooLarge.saved, false);
+      assert.equal(tooLarge.reason, "entry_too_large");
+      assert.equal(state.saveCalls, 1);
+      assert.deepEqual(noRetryDelays, []);
+      state.earlySave413 = false;
     });
   });
 });

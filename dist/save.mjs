@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 
 import { createArchiveStream } from "./archive.mjs";
-import { requestSaveCheck, requestSaveStream } from "./client.mjs";
+import { requestSaveCheck, requestSaveStream, withBoundedRetry } from "./client.mjs";
 import { resolveCachePaths } from "./paths.mjs";
 import {
   STATE_COMPRESSION,
@@ -54,6 +54,24 @@ function explainClamp(clamp) {
     return "promote was skipped under merged_only policy because this job restored an unverified cache earlier";
   }
   return "";
+}
+
+const RETRYABLE_UPLOAD_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "EPIPE",
+  "ETIMEDOUT",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ERR_SOCKET_CLOSED",
+  "ERR_STREAM_PREMATURE_CLOSE",
+]);
+
+function isTransientUploadError(err) {
+  return Boolean(err && typeof err.code === "string" && RETRYABLE_UPLOAD_ERROR_CODES.has(err.code));
 }
 
 function parseSavePromote(env) {
@@ -192,32 +210,51 @@ export async function runSave(env = process.env, clientOptions = {}) {
   }
 
   // 3. Stream `tar | zstd` directly to host `jog-cache` with zero local archive temp file.
+  // A transient 502/503/504 or socket failure rebuilds a fresh archive stream so
+  // uploads get the same bounded retry window as restore and the save pre-check.
   const startedAt = Date.now();
   let archive = null;
-  let abortedEarly = false;
   let upload;
   try {
-    archive = createArchiveStream({ rootDir, relativePaths, compression });
-    // Prevent unhandled rejection if an early non-200 HTTP response aborts the archive pipeline.
-    archive.done.catch(() => {});
-    upload = await requestSaveStream({
-      origin: endpoint.origin,
-      runnerName: endpoint.runnerName,
-      key: primaryKey,
-      share: wireShare,
-      shareWithProtected: promote,
-      compression: archive.compression,
-      uncompressedBytes,
-      archiveStream: archive.stream,
-      onEarlyResponse: () => {
-        abortedEarly = true;
-        archive.abort();
-      },
-      ...clientOptions,
-    });
-    if (!abortedEarly) {
-      await archive.done;
-    }
+    const retryOptions = {
+      shouldRetryError: isTransientUploadError,
+      ...(clientOptions.maxAttempts !== undefined ? { maxAttempts: clientOptions.maxAttempts } : {}),
+      ...(clientOptions.retryDelaysMs !== undefined ? { retryDelaysMs: clientOptions.retryDelaysMs } : {}),
+      ...(clientOptions.sleepFn !== undefined ? { sleepFn: clientOptions.sleepFn } : {}),
+    };
+    upload = await withBoundedRetry(async () => {
+      const attemptArchive = createArchiveStream({ rootDir, relativePaths, compression });
+      archive = attemptArchive;
+      // Prevent unhandled rejection if an early non-200 HTTP response aborts the archive pipeline.
+      attemptArchive.done.catch(() => {});
+      let abortedEarly = false;
+      try {
+        const result = await requestSaveStream({
+          origin: endpoint.origin,
+          runnerName: endpoint.runnerName,
+          key: primaryKey,
+          share: wireShare,
+          shareWithProtected: promote,
+          compression: attemptArchive.compression,
+          uncompressedBytes,
+          archiveStream: attemptArchive.stream,
+          onEarlyResponse: () => {
+            abortedEarly = true;
+            attemptArchive.abort();
+          },
+          ...clientOptions,
+        });
+        if (result.kind !== "ok") {
+          attemptArchive.abort();
+        } else if (!abortedEarly) {
+          await attemptArchive.done;
+        }
+        return result;
+      } catch (err) {
+        attemptArchive.abort();
+        throw err;
+      }
+    }, retryOptions);
   } catch (err) {
     if (err instanceof assert.AssertionError) throw err;
     archive?.abort();

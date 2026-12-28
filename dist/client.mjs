@@ -135,16 +135,24 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function withBoundedRetry(
+export async function withBoundedRetry(
   fn,
   {
     maxAttempts = DEFAULT_MAX_ATTEMPTS,
     retryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
     sleepFn = sleep,
+    shouldRetryError,
   } = {},
 ) {
+  assert.ok(typeof fn === "function", "fn must be a function");
   assert.ok(Number.isInteger(maxAttempts) && maxAttempts >= 1 && maxAttempts <= 6, "maxAttempts out of range");
   assert.ok(typeof sleepFn === "function", "sleepFn must be a function");
+  if (shouldRetryError !== undefined) {
+    assert.ok(typeof shouldRetryError === "function", "shouldRetryError must be a function");
+  }
+  const canRetryError =
+    shouldRetryError ||
+    ((err) => !(err instanceof TimeoutError || err instanceof assert.AssertionError));
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     let retryAfterMs;
     try {
@@ -154,7 +162,7 @@ async function withBoundedRetry(
       }
       retryAfterMs = result.retryAfterMs;
     } catch (err) {
-      if (err instanceof TimeoutError || err instanceof assert.AssertionError || attempt + 1 === maxAttempts) {
+      if (!canRetryError(err) || attempt + 1 === maxAttempts) {
         throw err;
       }
     }

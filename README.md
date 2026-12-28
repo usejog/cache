@@ -168,6 +168,10 @@ Jog Cache is enabled by default for every organization with **100 GB of free cac
 - Restore logs a single message and reports a cache miss (`cache-hit: false`, `cache-source: none`) so the job continues normally, unless `fail-on-cache-miss: true` is set.
 - Save skips cleanly with `cache-saved: false`.
 
+## Reliability
+
+Restores, save pre-checks, and streaming save uploads retry transient `502`/`503`/`504` responses and socket errors with bounded backoff: five attempts with 1s, 2s, 4s, and 6s delays, honoring `Retry-After` up to 12s per wait. Save uploads rebuild the archive stream for each retry. Non-retryable responses, timeouts, and local archive errors fail without retrying.
+
 ## Pricing and quotas
 
 - **100 GB free** shared across all repositories in an organization — more than Blacksmith or GitHub (decimal GB = 1,000,000,000 bytes), metered on compressed bytes in committed entries.
