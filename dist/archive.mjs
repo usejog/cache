@@ -10,6 +10,15 @@ import { VALID_COMPRESSIONS } from "./runtime.mjs";
 
 const MAX_STDERR_BYTES = 8192;
 
+// Fixed 16-byte prefix describing how archive member paths are rooted. It is
+// written before the (optionally compressed) tar stream and stripped before
+// decompression so legacy archives without a prefix remain readable.
+const ARCHIVE_MAGIC = Buffer.from([0x00, 0x4a, 0x4f, 0x47, 0x43, 0x41, 0x43, 0x48, 0x45]); // "\0JOGCACHE"
+const ARCHIVE_HEADER_VERSION = 1;
+export const ARCHIVE_HEADER_BYTES = 16;
+export const ARCHIVE_ROOT_WORKSPACE = "workspace";
+export const ARCHIVE_ROOT_FILESYSTEM = "filesystem";
+
 let cachedZstdAvailable = null;
 
 export function hasZstd() {
@@ -89,6 +98,162 @@ function waitForChildren(children) {
   );
 }
 
+function encodeArchiveHeader(rootMode) {
+  assert.ok(
+    rootMode === ARCHIVE_ROOT_WORKSPACE || rootMode === ARCHIVE_ROOT_FILESYSTEM,
+    `unsupported archive root mode: ${rootMode}`,
+  );
+  const header = Buffer.alloc(ARCHIVE_HEADER_BYTES);
+  ARCHIVE_MAGIC.copy(header, 0);
+  header[9] = ARCHIVE_HEADER_VERSION;
+  header[10] = rootMode === ARCHIVE_ROOT_WORKSPACE ? 0x57 : 0x46;
+  return header;
+}
+
+/**
+ * Peeks the optional archive root header without consuming the payload.
+ *
+ * Returns `{ rootMode, headerBytes, stream }` where `rootMode` is null for
+ * legacy archives and `stream` replays the peeked bytes followed by the rest
+ * of `inputStream`. The returned stream forwards original stream errors and
+ * premature close as errors, and tears down the source when the consumer stops
+ * reading early.
+ */
+export function readArchiveMetadata(inputStream) {
+  assert.ok(inputStream && typeof inputStream.on === "function", "inputStream is required");
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let bufferedBytes = 0;
+    let settled = false;
+    let inputEnded = false;
+
+    const removeProbeListeners = () => {
+      inputStream.removeListener("data", onData);
+      inputStream.removeListener("end", onEnd);
+      inputStream.removeListener("error", onError);
+      inputStream.removeListener("close", onClose);
+    };
+
+    const fail = (err, destroyInput) => {
+      if (settled) return;
+      settled = true;
+      removeProbeListeners();
+      if (destroyInput) {
+        inputStream.on("error", () => {});
+        inputStream.destroy();
+      }
+      reject(err);
+    };
+
+    const handoff = (rootMode, headerBytes) => {
+      if (settled) return;
+      settled = true;
+      removeProbeListeners();
+      inputStream.pause();
+
+      const rest = new PassThrough();
+      const prefix = Buffer.concat(chunks, bufferedBytes);
+      const replay = headerBytes > 0 ? prefix.subarray(headerBytes) : prefix;
+      let sourceEnded = inputEnded;
+
+      const onSourceEnd = () => {
+        sourceEnded = true;
+      };
+      const onSourceError = (err) => {
+        if (!rest.destroyed) rest.destroy(err);
+      };
+      const onSourceClose = () => {
+        if (!sourceEnded && !rest.destroyed) {
+          rest.destroy(new Error("Cache download stream closed prematurely before EOF"));
+        }
+      };
+      const cleanupHandoff = () => {
+        inputStream.removeListener("end", onSourceEnd);
+        inputStream.removeListener("error", onSourceError);
+        inputStream.removeListener("close", onSourceClose);
+      };
+
+      inputStream.on("end", onSourceEnd);
+      inputStream.on("error", onSourceError);
+      inputStream.on("close", onSourceClose);
+      rest.on("close", () => {
+        cleanupHandoff();
+        if (!sourceEnded && !inputStream.destroyed) {
+          inputStream.on("error", () => {});
+          inputStream.destroy();
+        }
+      });
+
+      if (replay.length > 0) rest.write(replay);
+      if (inputEnded) {
+        rest.end();
+      } else {
+        inputStream.pipe(rest);
+      }
+      resolve({ rootMode: rootMode ?? null, headerBytes, stream: rest });
+    };
+
+    const matchesMagicPrefix = (prefix) => {
+      const length = Math.min(prefix.length, ARCHIVE_MAGIC.length);
+      return prefix.subarray(0, length).equals(ARCHIVE_MAGIC.subarray(0, length));
+    };
+
+    const inspect = () => {
+      const prefix = Buffer.concat(chunks, bufferedBytes);
+      if (!matchesMagicPrefix(prefix)) {
+        handoff(null, 0);
+        return;
+      }
+      if (prefix.length < ARCHIVE_HEADER_BYTES) {
+        if (!inputEnded) return;
+        if (prefix.length >= ARCHIVE_MAGIC.length) {
+          fail(new Error("Truncated Jog cache archive header"), true);
+          return;
+        }
+        handoff(null, 0);
+        return;
+      }
+      const version = prefix[9];
+      if (version !== ARCHIVE_HEADER_VERSION) {
+        fail(new Error(`Unsupported Jog cache archive header version ${version}`), true);
+        return;
+      }
+      const modeByte = prefix[10];
+      if (modeByte === 0x57) {
+        handoff(ARCHIVE_ROOT_WORKSPACE, ARCHIVE_HEADER_BYTES);
+      } else if (modeByte === 0x46) {
+        handoff(ARCHIVE_ROOT_FILESYSTEM, ARCHIVE_HEADER_BYTES);
+      } else {
+        fail(new Error("Invalid Jog cache archive root mode"), true);
+      }
+    };
+
+    const onData = (chunk) => {
+      if (settled) return;
+      chunks.push(chunk);
+      bufferedBytes += chunk.length;
+      inspect();
+    };
+    const onEnd = () => {
+      if (settled) return;
+      inputEnded = true;
+      inspect();
+    };
+    const onError = (err) => fail(err, false);
+    const onClose = () => {
+      if (settled) return;
+      if (!inputEnded) {
+        fail(new Error("Cache download stream closed prematurely before EOF"), false);
+      }
+    };
+
+    inputStream.on("data", onData);
+    inputStream.on("end", onEnd);
+    inputStream.on("error", onError);
+    inputStream.on("close", onClose);
+  });
+}
+
 /**
  * Streams a tar archive (optionally piped through `zstd -T0`) directly into a
  * readable Node stream with zero intermediate archive temp file.
@@ -97,15 +262,20 @@ function waitForChildren(children) {
  * so arbitrarily many paths and paths with spaces/quotes never touch a shell
  * or hit argv length limits.
  *
+ * When `rootMode` is provided, a fixed 16-byte metadata prefix is emitted
+ * before the tar stream so restores can pick the same extraction root without
+ * depending on the restore step's `path` patterns.
+ *
  * Returns `{ stream, compression, done, abort }` where `done` resolves once every
  * child process exits 0 and cleans up the manifest file.
  */
-export function createArchiveStream({ rootDir, relativePaths, compression }) {
+export function createArchiveStream({ rootDir, relativePaths, compression, rootMode }) {
   assert.ok(typeof rootDir === "string" && rootDir.length > 0, "rootDir is required");
   if (!Array.isArray(relativePaths) || relativePaths.length === 0) {
     throw new Error("createArchiveStream requires at least one path");
   }
   const effectiveCompression = resolveCompression(compression);
+  const header = rootMode === undefined ? null : encodeArchiveHeader(rootMode);
   const manifestPath = path.resolve(
     os.tmpdir(),
     `jog-cache-manifest-${process.pid}-${crypto.randomBytes(8).toString("hex")}.lst`,
@@ -141,6 +311,7 @@ export function createArchiveStream({ rootDir, relativePaths, compression }) {
   }
 
   const out = new PassThrough();
+  if (header) out.write(header);
   // Hold back clean EOF on `out` until BOTH outputStream ends AND every child
   // exits 0. If `tar` or `zstd` fails mid-stream, `out.destroy(err)` aborts the
   // HTTP upload before EOF so a corrupt partial archive can never be committed.

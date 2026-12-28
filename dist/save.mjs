@@ -184,7 +184,7 @@ export async function runSave(env = process.env, clientOptions = {}) {
     return { saved: false, reason: "path_error" };
   }
 
-  const { rootDir, relativePaths, uncompressedBytes } = resolved;
+  const { rootDir, rootMode, relativePaths, uncompressedBytes } = resolved;
   if (relativePaths.length === 0) {
     setOutput("cache-saved", "false", env);
     warning(`Path validation failed: no files matched cache path(s) for key "${primaryKey}"; skipping save.`);
@@ -197,7 +197,7 @@ export async function runSave(env = process.env, clientOptions = {}) {
   let abortedEarly = false;
   let upload;
   try {
-    archive = createArchiveStream({ rootDir, relativePaths, compression });
+    archive = createArchiveStream({ rootDir, rootMode, relativePaths, compression });
     // Prevent unhandled rejection if an early non-200 HTTP response aborts the archive pipeline.
     archive.done.catch(() => {});
     upload = await requestSaveStream({

@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
+import path from "node:path";
 
-import { extractArchiveStream } from "./archive.mjs";
+import {
+  ARCHIVE_ROOT_FILESYSTEM,
+  ARCHIVE_ROOT_WORKSPACE,
+  extractArchiveStream,
+  readArchiveMetadata,
+} from "./archive.mjs";
 import { requestRestore } from "./client.mjs";
 import { resolveExtractRoot } from "./paths.mjs";
 import {
@@ -251,12 +257,21 @@ export async function runRestore(env = process.env, clientOptions = {}) {
   try {
     const workspace = resolveWorkspace(env);
     const homeDir = resolveHomeDir(env);
-    const extractRoot = resolveExtractRoot(pathPatterns, workspace, homeDir);
+    const archive = await readArchiveMetadata(result.stream);
+    let extractRoot;
+    if (archive.rootMode === ARCHIVE_ROOT_WORKSPACE) {
+      extractRoot = workspace;
+    } else if (archive.rootMode === ARCHIVE_ROOT_FILESYSTEM) {
+      extractRoot = path.sep;
+    } else {
+      extractRoot = resolveExtractRoot(pathPatterns, workspace, homeDir);
+    }
     ({ streamedBytes } = await extractArchiveStream({
-      inputStream: result.stream,
+      inputStream: archive.stream,
       extractRoot,
       compression: result.compression,
     }));
+    streamedBytes += archive.headerBytes;
   } catch (err) {
     if (err instanceof assert.AssertionError) throw err;
     emitOutputs({ hit: false });

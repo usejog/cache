@@ -8,7 +8,7 @@ import { Readable } from "node:stream";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 
-import { extractArchiveStream } from "../dist/archive.mjs";
+import { createArchiveStream, extractArchiveStream } from "../dist/archive.mjs";
 import { requestRestore, requestSaveCheck } from "../dist/client.mjs";
 import { globToRegExp, resolveCachePaths, resolveExtractRoot } from "../dist/paths.mjs";
 import { runRestore } from "../dist/restore.mjs";
@@ -451,6 +451,160 @@ test("round-trip save and restore preserves files, exec mode, !exclusions, and u
   });
 });
 
+test("archives record root mode so restores ignore mismatched path patterns and legacy archives still restore", async () => {
+  await withTempDir("jog-root-provenance-", async (tmp) => {
+    await withMockHostCache(async ({ origin, blobs }) => {
+      const base = fs.realpathSync(tmp);
+      const fakeHome = path.join(base, "home");
+      fs.mkdirSync(path.join(fakeHome, ".cache"), { recursive: true });
+      fs.writeFileSync(path.join(fakeHome, ".cache", "data.txt"), "external-data");
+      const wsA = path.join(base, "ws-a");
+      fs.mkdirSync(path.join(wsA, "build"), { recursive: true });
+      fs.writeFileSync(path.join(wsA, "build", "tool.txt"), "mixed-v1");
+
+      const baseEnv = {
+        JOG_CACHE_URL: origin,
+        RUNNER_NAME: "jog-test-runner",
+      };
+
+      // 1. Mixed workspace + external path archives with filesystem root mode.
+      const saveMixed = await runSave({
+        ...baseEnv,
+        HOME: fakeHome,
+        GITHUB_WORKSPACE: wsA,
+        GITHUB_OUTPUT: path.join(tmp, "mixed-save.out"),
+        INPUT_PATH: "build\n~/.cache",
+        INPUT_KEY: "mixed-root-key",
+        INPUT_COMPRESSION: "none",
+      });
+      assert.equal(saveMixed.saved, true);
+      assert.equal(blobs.has("mixed-root-key"), true);
+
+      // Restore with only the workspace pattern: the recorded filesystem root still
+      // extracts both members at their original absolute paths instead of nesting
+      // them under the checkout directory.
+      fs.rmSync(path.join(wsA, "build"), { recursive: true, force: true });
+      fs.rmSync(path.join(fakeHome, ".cache"), { recursive: true, force: true });
+      const restoredMixed = await runRestore({
+        ...baseEnv,
+        HOME: fakeHome,
+        GITHUB_WORKSPACE: wsA,
+        GITHUB_OUTPUT: path.join(tmp, "mixed-restore.out"),
+        GITHUB_STATE: path.join(tmp, "mixed-restore.state"),
+        INPUT_PATH: "build",
+        INPUT_KEY: "mixed-root-key",
+      });
+      assert.equal(restoredMixed.hit, true);
+      assert.equal(fs.readFileSync(path.join(wsA, "build", "tool.txt"), "utf8"), "mixed-v1");
+      assert.equal(fs.readFileSync(path.join(fakeHome, ".cache", "data.txt"), "utf8"), "external-data");
+      assert.equal(fs.existsSync(path.join(wsA, path.relative(path.sep, wsA))), false);
+
+      // 2. An absent optional external path no longer forces root-relative storage:
+      // workspace entries stay portable across checkout directories and restores
+      // honor the recorded workspace root even when the restore path patterns
+      // include the absent external path.
+      const wsSource = path.join(base, "checkout-a");
+      const wsDest = path.join(base, "checkout-b");
+      fs.mkdirSync(path.join(wsSource, "build"), { recursive: true });
+      fs.mkdirSync(wsDest, { recursive: true });
+      fs.writeFileSync(path.join(wsSource, "build", "app.txt"), "portable");
+      const savedPortable = await runSave({
+        ...baseEnv,
+        HOME: fakeHome,
+        GITHUB_WORKSPACE: wsSource,
+        GITHUB_OUTPUT: path.join(tmp, "portable-save.out"),
+        INPUT_PATH: "build\n~/.optional-missing",
+        INPUT_KEY: "portable-root-key",
+        INPUT_COMPRESSION: "none",
+      });
+      assert.equal(savedPortable.saved, true);
+
+      fs.rmSync(wsSource, { recursive: true, force: true });
+      const restoredPortable = await runRestore({
+        ...baseEnv,
+        HOME: fakeHome,
+        GITHUB_WORKSPACE: wsDest,
+        GITHUB_OUTPUT: path.join(tmp, "portable-restore.out"),
+        GITHUB_STATE: path.join(tmp, "portable-restore.state"),
+        INPUT_PATH: "build\n~/.optional-missing",
+        INPUT_KEY: "portable-root-key",
+      });
+      assert.equal(restoredPortable.hit, true);
+      assert.equal(fs.readFileSync(path.join(wsDest, "build", "app.txt"), "utf8"), "portable");
+      assert.equal(fs.existsSync(wsSource), false);
+
+      // 3. Headerless legacy archives still use the old request-pattern heuristic.
+      const legacySource = path.join(base, "legacy-src");
+      const legacyDest = path.join(base, "legacy-dst");
+      fs.mkdirSync(path.join(legacySource, "target"), { recursive: true });
+      fs.mkdirSync(legacyDest, { recursive: true });
+      fs.writeFileSync(path.join(legacySource, "target", "old.txt"), "legacy");
+      const legacyArchive = createArchiveStream({
+        rootDir: legacySource,
+        relativePaths: ["target"],
+        compression: "none",
+      });
+      const legacyChunks = [];
+      for await (const chunk of legacyArchive.stream) legacyChunks.push(chunk);
+      await legacyArchive.done;
+      blobs.set("legacy-root-key", {
+        data: Buffer.concat(legacyChunks),
+        compression: "none",
+        scope: "refs/heads/feature-x",
+        branch: "feature-x",
+        viaShared: false,
+      });
+      const restoredLegacy = await runRestore({
+        ...baseEnv,
+        HOME: fakeHome,
+        GITHUB_WORKSPACE: legacyDest,
+        GITHUB_OUTPUT: path.join(tmp, "legacy-restore.out"),
+        GITHUB_STATE: path.join(tmp, "legacy-restore.state"),
+        INPUT_PATH: "target",
+        INPUT_KEY: "legacy-root-key",
+      });
+      assert.equal(restoredLegacy.hit, true);
+      assert.equal(fs.readFileSync(path.join(legacyDest, "target", "old.txt"), "utf8"), "legacy");
+
+      // 4. Unknown header versions fail cleanly without extracting.
+      const rootedArchive = createArchiveStream({
+        rootDir: legacySource,
+        rootMode: "workspace",
+        relativePaths: ["target"],
+        compression: "none",
+      });
+      const rootedChunks = [];
+      for await (const chunk of rootedArchive.stream) rootedChunks.push(chunk);
+      await rootedArchive.done;
+      const badHeader = Buffer.concat(rootedChunks);
+      badHeader[9] = 2;
+      blobs.set("bad-header-key", {
+        data: badHeader,
+        compression: "none",
+        scope: "refs/heads/feature-x",
+        branch: "feature-x",
+        viaShared: false,
+      });
+      const badDest = path.join(base, "bad-header-dest");
+      fs.mkdirSync(badDest, { recursive: true });
+      const badOut = path.join(tmp, "bad-header.out");
+      const badRes = await runRestore({
+        ...baseEnv,
+        HOME: fakeHome,
+        GITHUB_WORKSPACE: badDest,
+        GITHUB_OUTPUT: badOut,
+        GITHUB_STATE: path.join(tmp, "bad-header.state"),
+        INPUT_PATH: "target",
+        INPUT_KEY: "bad-header-key",
+      });
+      assert.equal(badRes.hit, false);
+      assert.equal(badRes.reason, "extract_error");
+      assert.equal(readOutputs(badOut)["cache-hit"], "false");
+      assert.equal(fs.existsSync(path.join(badDest, "target")), false);
+    });
+  });
+});
+
 test("prefix restore-keys match succeeds with fail-on-cache-miss and lookup-only skips extraction and save", async () => {
   await withTempDir("jog-prefix-lookup-", async (tmp) => {
     await withMockHostCache(async ({ origin }) => {
@@ -829,17 +983,26 @@ test("resolveCachePaths handles globs, trailing slashes, ordered re-inclusions, 
     ]);
     assert.deepEqual(resolveCachePaths(["a", "a-b", "a/child"], ws, fakeHome).relativePaths, ["a", "a-b"]);
 
-    // Mixed workspace & absent home path agree on extract root `/`.
+    // Absent optional external paths must not force workspace paths into root-relative storage.
     const mixedPatterns = ["a", "~/.absent-cargo"];
-    assert.equal(resolveCachePaths(mixedPatterns, ws, fakeHome).rootDir, path.sep);
+    const mixedRes = resolveCachePaths(mixedPatterns, ws, fakeHome);
+    assert.equal(mixedRes.rootDir, ws);
+    assert.equal(mixedRes.rootMode, "workspace");
+    assert.deepEqual(mixedRes.relativePaths, ["a"]);
+    // Legacy fallback used for headerless archives still derives its root from the request patterns.
     assert.equal(resolveExtractRoot(mixedPatterns, ws, fakeHome), path.sep);
 
-    // Existing home path expands under env.HOME.
+    // Existing home path expands under env.HOME and switches to root-relative storage.
     fs.mkdirSync(path.join(fakeHome, ".cargo"), { recursive: true });
     fs.writeFileSync(path.join(fakeHome, ".cargo", "config.toml"), "[net]\n");
     const homeRes = resolveCachePaths(["~/.cargo"], ws, fakeHome);
     assert.equal(homeRes.rootDir, path.sep);
+    assert.equal(homeRes.rootMode, "filesystem");
     assert.deepEqual(homeRes.relativePaths, [path.relative(path.sep, path.join(fakeHome, ".cargo"))]);
+
+    const mixedExisting = resolveCachePaths(["a", "~/.cargo"], ws, fakeHome);
+    assert.equal(mixedExisting.rootDir, path.sep);
+    assert.equal(mixedExisting.rootMode, "filesystem");
   });
 });
 

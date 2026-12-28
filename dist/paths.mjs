@@ -251,11 +251,14 @@ function hasExclusionInside(dirPath, exclusions) {
  * and re-inclusions) into a deduplicated, ancestor-pruned list of existing paths
  * to archive plus total uncompressed byte count.
  *
- * Returns `{ rootDir, relativePaths, uncompressedBytes }`:
- * - If every non-excluded pattern lies inside `workspaceDir`, `rootDir = workspaceDir`
- *   and paths are workspace-relative (portable across runner checkout paths).
- * - If any pattern lies outside `workspaceDir` (e.g. `~/.cargo`), `rootDir = "/"`
- *   and every path is stored relative to `/` with no leading slash.
+ * Returns `{ rootDir, rootMode, relativePaths, uncompressedBytes }`:
+ * - If every resolved path lies inside `workspaceDir`, `rootMode = "workspace"`,
+ *   `rootDir = workspaceDir`, and paths are workspace-relative (portable across
+ *   runner checkout paths). Patterns for optional external paths that do not
+ *   exist at save time do not force root-relative storage.
+ * - If any resolved path lies outside `workspaceDir` (e.g. `~/.cargo`),
+ *   `rootMode = "filesystem"`, `rootDir = "/"`, and every path is stored
+ *   relative to `/` with no leading slash.
  */
 export function resolveCachePaths(
   patterns,
@@ -366,7 +369,7 @@ export function resolveCachePaths(
 
   const sortedAbs = Array.from(finalPaths).sort();
   if (sortedAbs.length === 0) {
-    return { rootDir: absWorkspace, relativePaths: [], uncompressedBytes: 0 };
+    return { rootDir: absWorkspace, rootMode: "workspace", relativePaths: [], uncompressedBytes: 0 };
   }
 
   // Prune redundant descendants already covered by any ancestor directory in `kept`.
@@ -394,16 +397,18 @@ export function resolveCachePaths(
     minimal.push(p);
   }
 
-  // Always derive `rootDir` with the exact same rule as `resolveExtractRoot` so
-  // save and restore agree even when one of several workflow paths did not exist at save time.
-  const rootDir = resolveExtractRoot(patterns, absWorkspace, homeDir);
+  // Choose the archive root from the paths that actually exist so a missing
+  // optional external path cannot force every workspace entry into absolute
+  // root-relative storage. The chosen mode is recorded in the archive header.
+  const rootMode = minimal.every((p) => isPathWithin(p, absWorkspace)) ? "workspace" : "filesystem";
+  const rootDir = rootMode === "workspace" ? absWorkspace : path.sep;
   const relativePaths = minimal.map((p) => {
     const rel = path.relative(rootDir, p);
     return rel === "" ? "." : rel;
   });
 
   const uncompressedBytes = measureUncompressedBytes(minimal, maxWalkEntries);
-  return { rootDir, relativePaths, uncompressedBytes };
+  return { rootDir, rootMode, relativePaths, uncompressedBytes };
 }
 
 function measureUncompressedBytes(absPaths, maxEntries = MAX_WALK_ENTRIES) {
@@ -430,7 +435,8 @@ function measureUncompressedBytes(absPaths, maxEntries = MAX_WALK_ENTRIES) {
 }
 
 /**
- * Determines extraction root directory from the requested workflow `path:` patterns:
+ * Legacy extraction-root heuristic for archives that do not carry a recorded
+ * root mode:
  * - If every non-excluded pattern resolves inside `workspaceDir`, extract under `workspaceDir`.
  * - Otherwise (e.g. `~/.cargo` or `/opt/...`), extract under `/`.
  */
