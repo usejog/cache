@@ -89,6 +89,7 @@ async function withMockHostCache(fn) {
     restoreErrorStatus: 0,
     nonCache200: false,
     earlySave413: false,
+    earlySave200Status: "",
     oversizedCheckJson: false,
     totalRequests: 0,
     checkCalls: 0,
@@ -175,6 +176,12 @@ async function withMockHostCache(fn) {
 
     if (req.url === "/jog-cache/v1/save") {
       state.saveCalls += 1;
+      if (state.earlySave200Status) {
+        const status = state.earlySave200Status;
+        res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+        res.end(JSON.stringify(status === "already_exists" ? { status, entry_id: "01" } : { status }));
+        return;
+      }
       if (state.notConfiguredOnSaveUpload) {
         res.writeHead(503, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "blob_cache_not_configured" }));
@@ -653,6 +660,36 @@ test("save statuses: already_exists, in_progress, exceeds_repo_limit, pending_mi
 
       // Re-saving same key hits already_exists on pre-check.
       assert.equal((await runSave({ ...baseEnv, INPUT_KEY: "k-clamped" })).reason, "already_exists");
+    });
+  });
+});
+
+test("early 200 response during save upload aborts the archive and does not hang the post step", async () => {
+  await withTempDir("jog-early-200-", async (tmp) => {
+    await withMockHostCache(async ({ origin, state }) => {
+      fs.writeFileSync(path.join(tmp, "large.bin"), Buffer.alloc(8 * 1024 * 1024, 0x61));
+      const env = {
+        GITHUB_WORKSPACE: tmp,
+        GITHUB_OUTPUT: path.join(tmp, "early.out"),
+        JOG_CACHE_URL: origin,
+        RUNNER_NAME: "jog-test-runner",
+        INPUT_PATH: "large.bin",
+        INPUT_KEY: "early-200-key",
+        INPUT_COMPRESSION: "none",
+      };
+      state.earlySave200Status = "already_exists";
+      let timer;
+      const result = await Promise.race([
+        runSave(env),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("runSave hung after early 200 response")), 3000);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      assert.equal(result.saved, false);
+      assert.equal(result.reason, "already_exists");
+      assert.equal(state.saveCalls, 1);
+      state.earlySave200Status = "";
+      assert.equal(fs.existsSync(path.join(tmp, "early.out")), true);
     });
   });
 });

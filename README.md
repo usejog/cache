@@ -19,6 +19,8 @@ Drop-in replacement for `actions/cache`:
 
 On a primary `key` miss, `usejog/cache@v1` saves the cache automatically in its post-job step if the job succeeds (set `save-always: true` to save after failures too).
 
+Streaming save uploads stop and clean up the local archive pipeline as soon as the server responds, including early `200` responses such as `already_exists`, so a save cannot hang waiting on a closed upload socket.
+
 ## Sharing & promotion
 
 Jog derives every job's trust tier, branch scope, and commit provenance directly from GitHub—workflows never choose their own trust tier. **Fork PRs do not write to shared, branch, or `main`/protected caches** (and in public repositories, and private repositories Jog has seen public before, Jog refuses fork PRs altogether so they never run on Jog).

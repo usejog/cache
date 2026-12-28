@@ -506,7 +506,12 @@ export function requestSaveStream({
         activeRes = res;
         try {
           const status = res.statusCode || 0;
-          if (status !== 200) {
+          // A response received before the request stream has ended means the
+          // server answered without consuming the full upload. Stop streaming
+          // immediately for any status, including 200, so the archive pipeline
+          // can never stall waiting for a dead request to drain.
+          const responseBeforeUploadComplete = status !== 200 || !req.writableEnded;
+          if (responseBeforeUploadComplete) {
             archiveStream.unpipe(req);
             if (onEarlyResponse) onEarlyResponse();
           }
@@ -517,6 +522,7 @@ export function requestSaveStream({
             if (!req.writableEnded && !req.destroyed) req.destroy();
             return;
           }
+          if (responseBeforeUploadComplete && !req.destroyed) req.destroy();
           finishResolve({ kind: "ok", body });
         } catch (err) {
           req.setTimeout(0);
