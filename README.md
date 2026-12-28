@@ -159,6 +159,7 @@ Use `usejog/cache@v1` when you want PR-to-PR sharing (`share: pr`), protected-br
 - **Wildcards:** `*` matches within one path segment, `**` matches across directories, and `?` matches a single character.
 - **Exclusions:** Prefix a line with `!` to exclude a file, directory, or glob. Patterns evaluate top to bottom, so a later pattern can re-include an excluded path.
 - **Home expansion and portability:** Leading `~` and `~/` expand to `$HOME`. When every non-excluded pattern resolves inside `$GITHUB_WORKSPACE`, paths archive relative to the workspace so entries restore across checkout directories. When any pattern points outside the workspace (such as `~/.cargo/registry`), paths archive relative to `/`.
+- **Extraction safety:** Restores extract into a staging directory and merge into place only after the download and decompression complete cleanly. A corrupt or truncated archive leaves existing workspace files untouched and skips the post-job save so an incomplete tree cannot poison the cache.
 - **Limits:** Keys and `restore-keys` entries are capped at 512 UTF-8 bytes with no commas or ASCII control characters. Up to 16 `restore-keys` prefixes are accepted per restore. Single cache entries are capped at 16 GiB compressed.
 
 ## Non-Jog runners and rollout behavior

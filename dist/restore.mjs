@@ -260,7 +260,10 @@ export async function runRestore(env = process.env, clientOptions = {}) {
   } catch (err) {
     if (err instanceof assert.AssertionError) throw err;
     emitOutputs({ hit: false });
-    persistPostState({ skipSave: lookupOnly || failOnMiss });
+    // Never let the post step save after an extraction failure, even when the
+    // step itself continues as a cache miss: the workspace may be incomplete
+    // or the archive corrupt, and saving it would poison the primary key.
+    persistPostState({ skipSave: true });
     if (failOnMiss) {
       throw new Error(`usejog/cache restore extraction failed: ${err.message}`);
     }

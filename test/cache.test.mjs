@@ -8,7 +8,7 @@ import { Readable } from "node:stream";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 
-import { extractArchiveStream } from "../dist/archive.mjs";
+import { createArchiveStream, extractArchiveStream } from "../dist/archive.mjs";
 import { requestRestore, requestSaveCheck } from "../dist/client.mjs";
 import { globToRegExp, resolveCachePaths, resolveExtractRoot } from "../dist/paths.mjs";
 import { runRestore } from "../dist/restore.mjs";
@@ -1506,6 +1506,157 @@ test("timeouts are non-retryable and restore separates pre-header metadata timeo
       stallServer.closeAllConnections();
       await new Promise((resolve) => stallServer.close(resolve));
     }
+  });
+});
+
+test("failed extraction leaves the workspace untouched, skips post-save, and successful restores merge safely", async () => {
+  await withTempDir("jog-staged-extract-", async (tmp) => {
+    await withMockHostCache(async ({ origin, blobs, state }) => {
+      const src = path.join(tmp, "src");
+      fs.mkdirSync(src, { recursive: true });
+      fs.writeFileSync(path.join(src, "a.txt"), "A".repeat(4096));
+      fs.writeFileSync(path.join(src, "b.txt"), "B".repeat(10000));
+      const fullArchive = createArchiveStream({
+        rootDir: src,
+        relativePaths: ["a.txt", "b.txt"],
+        compression: "none",
+      });
+      const chunks = [];
+      for await (const chunk of fullArchive.stream) chunks.push(chunk);
+      await fullArchive.done;
+      const complete = Buffer.concat(chunks);
+      const truncated = complete.subarray(0, 512 + 4096 + 512 + 100);
+
+      blobs.set("truncated-staged", {
+        data: truncated,
+        compression: "none",
+        scope: "refs/heads/main",
+        branch: "main",
+        viaShared: false,
+      });
+
+      const ws = path.join(tmp, "ws");
+      fs.mkdirSync(path.join(ws, "existing"), { recursive: true });
+      fs.writeFileSync(path.join(ws, "a.txt"), "original-a");
+      fs.writeFileSync(path.join(ws, "existing", "keep.txt"), "keep");
+      const stateFile = path.join(tmp, "staged.state");
+      const outFile = path.join(tmp, "staged.out");
+      const baseEnv = {
+        GITHUB_WORKSPACE: ws,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_STATE: stateFile,
+        JOG_CACHE_URL: origin,
+        RUNNER_NAME: "jog-test-runner",
+        INPUT_PATH: "a.txt\nb.txt",
+        INPUT_KEY: "truncated-staged",
+      };
+
+      const failed = await runRestore(baseEnv);
+      assert.equal(failed.hit, false);
+      assert.equal(failed.reason, "extract_error");
+      assert.equal(fs.readFileSync(path.join(ws, "a.txt"), "utf8"), "original-a");
+      assert.equal(fs.existsSync(path.join(ws, "b.txt")), false);
+      assert.equal(fs.readFileSync(path.join(ws, "existing", "keep.txt"), "utf8"), "keep");
+      assert.equal(parseFileCommands(stateFile).values[STATE_SKIP_SAVE], "true");
+      assert.equal(
+        fs.readdirSync(ws).some((name) => name.startsWith(".jog-cache-staging-")),
+        false,
+        "staging directory must be cleaned up",
+      );
+
+      const saveAfterFailure = await runSave({ ...baseEnv, ...stateToEnv(stateFile) });
+      assert.equal(saveAfterFailure.saved, false);
+      assert.equal(saveAfterFailure.reason, "skipped");
+      assert.equal(state.saveCalls, 0);
+
+      // A complete archive commits over conflicts while preserving unrelated files.
+      blobs.set("complete-staged", {
+        data: complete,
+        compression: "none",
+        scope: "refs/heads/main",
+        branch: "main",
+        viaShared: false,
+      });
+      const restored = await runRestore({
+        ...baseEnv,
+        GITHUB_OUTPUT: path.join(tmp, "complete.out"),
+        GITHUB_STATE: path.join(tmp, "complete.state"),
+        INPUT_KEY: "complete-staged",
+      });
+      assert.equal(restored.hit, true);
+      assert.equal(fs.readFileSync(path.join(ws, "a.txt"), "utf8"), "A".repeat(4096));
+      assert.equal(fs.readFileSync(path.join(ws, "b.txt"), "utf8"), "B".repeat(10000));
+      assert.equal(fs.readFileSync(path.join(ws, "existing", "keep.txt"), "utf8"), "keep");
+      assert.equal(
+        fs.readdirSync(ws).some((name) => name.startsWith(".jog-cache-staging-")),
+        false,
+      );
+
+      // Commit preflight rejects directory/file conflicts before moving any entry.
+      const conflictSrc = path.join(tmp, "conflict-src");
+      fs.mkdirSync(conflictSrc, { recursive: true });
+      fs.writeFileSync(path.join(conflictSrc, "moved.txt"), "moved");
+      fs.writeFileSync(path.join(conflictSrc, "conflict"), "file");
+      const conflictArchive = createArchiveStream({
+        rootDir: conflictSrc,
+        relativePaths: ["moved.txt", "conflict"],
+        compression: "none",
+      });
+      const conflictChunks = [];
+      for await (const chunk of conflictArchive.stream) conflictChunks.push(chunk);
+      await conflictArchive.done;
+      const conflictDest = path.join(tmp, "conflict-dest");
+      fs.mkdirSync(path.join(conflictDest, "conflict"), { recursive: true });
+      fs.writeFileSync(path.join(conflictDest, "conflict", "keep.txt"), "keep");
+      await assert.rejects(
+        () =>
+          extractArchiveStream({
+            inputStream: Readable.from(conflictChunks),
+            extractRoot: conflictDest,
+            compression: "none",
+          }),
+        /Cannot replace non-empty directory/,
+      );
+      assert.equal(fs.existsSync(path.join(conflictDest, "moved.txt")), false);
+      assert.equal(fs.readFileSync(path.join(conflictDest, "conflict", "keep.txt"), "utf8"), "keep");
+
+      // A pre-existing workspace symlink is replaced, never followed, so staged
+      // entries cannot write outside the extraction root.
+      const symlinkSource = path.join(tmp, "symlink-source");
+      fs.mkdirSync(path.join(symlinkSource, "build"), { recursive: true });
+      fs.writeFileSync(path.join(symlinkSource, "build", "a.txt"), "safe");
+      const symlinkArchive = createArchiveStream({
+        rootDir: symlinkSource,
+        relativePaths: [path.join("build", "a.txt")],
+        compression: "none",
+      });
+      const symlinkChunks = [];
+      for await (const chunk of symlinkArchive.stream) symlinkChunks.push(chunk);
+      await symlinkArchive.done;
+      const outsideTarget = path.join(tmp, "outside-symlink-destination");
+      const symlinkDest = path.join(tmp, "symlink-dest");
+      fs.mkdirSync(outsideTarget, { recursive: true });
+      fs.mkdirSync(symlinkDest, { recursive: true });
+      fs.symlinkSync(outsideTarget, path.join(symlinkDest, "build"));
+      await extractArchiveStream({
+        inputStream: Readable.from(symlinkChunks),
+        extractRoot: symlinkDest,
+        compression: "none",
+      });
+      assert.deepEqual(fs.readdirSync(outsideTarget), []);
+      assert.equal(fs.lstatSync(path.join(symlinkDest, "build")).isSymbolicLink(), false);
+      assert.equal(fs.readFileSync(path.join(symlinkDest, "build", "a.txt"), "utf8"), "safe");
+
+      // A non-directory extraction root destroys the download stream and fails cleanly.
+      const badRoot = path.join(tmp, "root-file");
+      fs.writeFileSync(badRoot, "not a directory");
+      const download = Readable.from([Buffer.from("irrelevant")]);
+      await assert.rejects(
+        () => extractArchiveStream({ inputStream: download, extractRoot: badRoot, compression: "none" }),
+        /not a directory/,
+      );
+      assert.equal(download.destroyed, true);
+    });
   });
 });
 

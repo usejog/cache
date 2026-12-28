@@ -171,9 +171,138 @@ export function createArchiveStream({ rootDir, relativePaths, compression }) {
   return { stream: out, compression: effectiveCompression, done, abort };
 }
 
+function lstatOrNull(targetPath) {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch (err) {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+function createStagingDirectory(extractRoot) {
+  let rootStat = null;
+  try {
+    rootStat = fs.statSync(extractRoot);
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+  }
+  if (rootStat === null) {
+    fs.mkdirSync(extractRoot, { recursive: true });
+  } else if (!rootStat.isDirectory()) {
+    throw new Error(`Cache extraction root is not a directory: ${extractRoot}`);
+  }
+
+  try {
+    return fs.mkdtempSync(path.join(extractRoot, ".jog-cache-staging-"));
+  } catch (err) {
+    if (err.code !== "EACCES" && err.code !== "EPERM" && err.code !== "EROFS") throw err;
+  }
+  return fs.mkdtempSync(path.join(os.tmpdir(), "jog-cache-staging-"));
+}
+
+function validateCommitTree(stagingDir, targetDir) {
+  for (const name of fs.readdirSync(stagingDir)) {
+    const src = path.join(stagingDir, name);
+    const dst = path.join(targetDir, name);
+    const srcStat = fs.lstatSync(src);
+    const dstStat = lstatOrNull(dst);
+    if (!dstStat) continue;
+    if (srcStat.isDirectory()) {
+      if (dstStat.isDirectory()) validateCommitTree(src, dst);
+      continue;
+    }
+    if (dstStat.isDirectory() && fs.readdirSync(dst).length > 0) {
+      throw new Error(`Cannot replace non-empty directory '${dst}' with cache entry '${name}'`);
+    }
+  }
+}
+
+function copyAcrossDevices(src, dst) {
+  const srcStat = fs.lstatSync(src);
+  const existing = lstatOrNull(dst);
+  if (srcStat.isDirectory()) {
+    if (existing && !existing.isDirectory()) {
+      fs.unlinkSync(dst);
+    } else if (!existing) {
+      fs.mkdirSync(dst, { mode: 0o700 });
+    }
+    for (const name of fs.readdirSync(src)) {
+      copyAcrossDevices(path.join(src, name), path.join(dst, name));
+    }
+    fs.chmodSync(dst, srcStat.mode & 0o7777);
+    try {
+      fs.utimesSync(dst, srcStat.atime, srcStat.mtime);
+    } catch {
+      // Best-effort metadata parity
+    }
+    return;
+  }
+  if (existing) {
+    if (existing.isDirectory()) fs.rmdirSync(dst);
+    else fs.unlinkSync(dst);
+  }
+  if (srcStat.isSymbolicLink()) {
+    fs.symlinkSync(fs.readlinkSync(src), dst);
+    return;
+  }
+  if (srcStat.isFile()) {
+    fs.copyFileSync(src, dst);
+    fs.chmodSync(dst, srcStat.mode & 0o7777);
+    try {
+      fs.utimesSync(dst, srcStat.atime, srcStat.mtime);
+    } catch {
+      // Best-effort metadata parity
+    }
+    return;
+  }
+  fs.cpSync(src, dst, { force: true });
+}
+
+function renameOrCopy(src, dst) {
+  try {
+    fs.renameSync(src, dst);
+  } catch (err) {
+    if (err.code !== "EXDEV") throw err;
+    copyAcrossDevices(src, dst);
+    fs.rmSync(src, { recursive: true, force: true });
+  }
+}
+
+function moveEntry(src, dst) {
+  const srcStat = fs.lstatSync(src);
+  const dstStat = lstatOrNull(dst);
+  if (srcStat.isDirectory()) {
+    if (dstStat && !dstStat.isDirectory()) fs.unlinkSync(dst);
+    if (!dstStat || !dstStat.isDirectory()) {
+      renameOrCopy(src, dst);
+      return;
+    }
+    for (const name of fs.readdirSync(src)) {
+      moveEntry(path.join(src, name), path.join(dst, name));
+    }
+    fs.rmdirSync(src);
+    return;
+  }
+  if (dstStat && dstStat.isDirectory()) fs.rmdirSync(dst);
+  renameOrCopy(src, dst);
+}
+
+function commitStagingTree(stagingRoot, extractRoot) {
+  validateCommitTree(stagingRoot, extractRoot);
+  for (const name of fs.readdirSync(stagingRoot)) {
+    moveEntry(path.join(stagingRoot, name), path.join(extractRoot, name));
+  }
+}
+
 /**
- * Extracts a compressed (or raw) tar stream directly into `extractRoot` with
- * zero intermediate archive temp file.
+ * Extracts a compressed (or raw) tar stream into `extractRoot` with zero
+ * intermediate archive temp file.
+ *
+ * Entries are first extracted into a staging directory and merged into
+ * `extractRoot` only after the whole stream and every child process complete
+ * successfully, so a corrupt or truncated download cannot partially overwrite
+ * the workspace or leave cache poisoning behind for a post-step save.
  *
  * Security: never passes `-P` / `--absolute-names`, so both GNU tar and BSD
  * tar refuse `..` path traversal and leading `/` escapes.
@@ -190,13 +319,19 @@ export async function extractArchiveStream({ inputStream, extractRoot, compressi
     throw new Error(`Cannot decompress '${codec}' cache archive: 'zstd' is not installed`);
   }
 
-  fs.mkdirSync(extractRoot, { recursive: true });
+  let stagingRoot;
+  try {
+    stagingRoot = createStagingDirectory(extractRoot);
+  } catch (err) {
+    if (!inputStream.destroyed) inputStream.destroy();
+    throw err;
+  }
 
   // GNU tar and BSD tar both refuse `..` traversal without `-P`.
   // `--no-same-owner` avoids root-chown surprises while preserving executable modes.
   const tar = spawnTool(
     "tar",
-    ["-C", extractRoot, "--no-same-owner", "-xf", "-"],
+    ["-C", stagingRoot, "--no-same-owner", "-xf", "-"],
     ["pipe", "ignore", "pipe"],
   );
   const children = [tar];
@@ -252,12 +387,19 @@ export async function extractArchiveStream({ inputStream, extractRoot, compressi
 
   try {
     await Promise.all([pipeDone, procsDone]);
+    commitStagingTree(stagingRoot, extractRoot);
+    return { streamedBytes };
   } catch (err) {
     inputStream.unpipe(writerStream);
     if (!inputStream.destroyed) inputStream.destroy();
     if (!writerStream.destroyed) writerStream.destroy();
     killChildren(children);
     throw err;
+  } finally {
+    try {
+      fs.rmSync(stagingRoot, { recursive: true, force: true });
+    } catch {
+      // Best-effort staging cleanup
+    }
   }
-  return { streamedBytes };
 }
